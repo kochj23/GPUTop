@@ -1,0 +1,21 @@
+# Hand-written from the documented instance-name format of the Windows
+# "GPU Engine", "GPU Adapter Memory" and "GPU Process Memory" counter sets.
+# NOT captured from a real machine. Columns: counter set, instance, value.
+engine	pid_1234_luid_0x00000000_0x0000C4CF_phys_0_eng_0_engtype_3D	30.5
+engine	pid_1234_luid_0x00000000_0x0000C4CF_phys_0_eng_1_engtype_VideoDecode	10
+engine	pid_5678_luid_0x00000000_0x0000C4CF_phys_0_eng_0_engtype_3D	12.25
+engine	pid_5678_luid_0x00000000_0x0000C4CF_phys_0_eng_5_engtype_Copy	0
+engine	pid_4_luid_0x00000000_0x0000C4CF_phys_0_eng_0_engtype_3D	0
+engine	pid_1234_luid_0x00000000_0x00011A2B_phys_0_eng_0_engtype_3D	80
+engine	pid_9999_luid_0x00000000_0x00011A2B_phys_0_eng_0_engtype_3D	70
+engine	pid_1234_luid_0x00000000_0x0000F00D_phys_0_eng_0_engtype_3D	5
+engine	pid_777_luid_0x00000001_0x00000002_phys_0_eng_0_engtype_Compute	55
+adapter_mem	luid_0x00000000_0x0000C4CF_phys_0	536870912
+adapter_mem	luid_0x00000000_0x00011A2B_phys_0	6442450944
+adapter_mem	luid_0x00000000_0x0000F00D_phys_0	0
+shared_mem	luid_0x00000000_0x0000C4CF_phys_0	1073741824
+process_mem	pid_1234_luid_0x00000000_0x0000C4CF_phys_0	268435456
+process_mem	pid_5678_luid_0x00000000_0x0000C4CF_phys_0	134217728
+process_mem	pid_4_luid_0x00000000_0x0000C4CF_phys_0	0
+process_mem	pid_9999_luid_0x00000000_0x00011A2B_phys_0	6000000000
+not-a-gpu-instance	_Total	1

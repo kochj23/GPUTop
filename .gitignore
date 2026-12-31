@@ -1,0 +1,13 @@
+/gputop
+/gputop.exe
+/dist/
+*.test
+*.out
+*.log
+.DS_Store
+.env
+*.p12
+*.cer
+*.mobileprovision
+secrets.json
+credentials.json
