@@ -204,7 +204,7 @@ it, they are filled in:
 | Linux, AMD (amdgpu) | Every user's GPU clients and their memory. `partial` becomes `false`. Per-process GPU % only if the driver exposes engine time for the workload. | Yes, on hardware: see below |
 | Linux, NVIDIA | Nothing: `nvidia-smi` already sees all processes. | Unprivileged run reported by an outside tester on a DGX Spark (GB10, Linux arm64, 0.2.0): snapshot, JSON, `load`, `serve` and `/metrics` worked, and the load average tracked a 95-second CUDA load and its decay. Root not tried; discrete NVIDIA cards not yet reported |
 | macOS | GPU power, from `powermetrics --samplers gpu_power`. No temperature: on Apple silicon `powermetrics` has no `smc` sampler. Everything else is already complete without root. | **Fixture-tested only; not run on hardware** (no root was available on the test Mac) |
-| Windows | Nothing yet. `privileged` reports whether the token is elevated. | Not run on hardware |
+| Windows | Nothing yet. `privileged` reports whether the token is elevated. | Elevated runs not reported |
 
 What the two Linux test machines showed, same binary, seconds apart:
 
@@ -389,7 +389,7 @@ New fields are only ever added; existing ones keep their names and meaning.
 | Linux, Intel (i915) | yes, see limits below | no | no | GPU %, memory, GPU time, user, command. Own processes only without root | Run on real hardware (Core Ultra, Arc graphics), unprivileged and as root: both the RC6 and the fdinfo paths |
 | Linux, Intel (xe) | from fdinfo, own processes only without root | no | no | as i915, without GPU time | Fixture-tested only |
 | Linux, NVIDIA | yes (`nvidia-smi`) | yes | yes | memory of compute apps, user, command; no GPU % | One outside report on real hardware (DGX Spark, GB10, Linux arm64, unified memory: the driver reports no GPU memory there, and a note says so). Discrete cards: fixture-tested only |
-| Windows (AMD, Intel, NVIDIA) | yes | dedicated and shared | no (NVIDIA: via `nvidia-smi`) | GPU % and dedicated memory; no user or command line | **Builds and is fixture-tested; not yet run on real hardware** (CI on `windows-latest` runs `gputop --json` as a smoke test, on a runner that may have no GPU) |
+| Windows (AMD, Intel, NVIDIA) | yes | dedicated and shared | no (NVIDIA: via `nvidia-smi`) | GPU % and dedicated memory; no user or command line | One outside user reports it working on Windows with an NVIDIA RTX 5090. That is a second-hand "it works": which commands were run and whether the numbers were checked against another tool was not recorded. AMD and Intel on Windows: fixture-tested only (CI on `windows-latest` runs `gputop --json` as a smoke test, on a runner that may have no GPU) |
 
 Honest limitations:
 
@@ -417,10 +417,11 @@ Honest limitations:
 - **GPU names on Linux** are vendor, driver and PCI ids
   (`AMD amdgpu [1002:1114]`): no PCI database is shipped.
 - **Windows** code compiles, is vetted and its counter parsing is tested
-  against a hand-written fixture, but it has never been run against a real
-  GPU. That includes the console handling of the live display (virtual
-  terminal input and output modes). Treat it as untested until someone
-  reports otherwise.
+  against a hand-written fixture. One outside user has reported it working
+  on Windows with an NVIDIA RTX 5090; nothing more detailed than that is
+  recorded, so the console handling of the live display (virtual terminal
+  input and output modes) and the accuracy of the counters are still
+  unconfirmed.
 
 ## How the numbers are obtained
 
@@ -503,4 +504,4 @@ MIT. Copyright (c) 2026 Jordan Koch. See [LICENSE](LICENSE).
 
 ## Help wanted
 
-The Windows port has only ever seen recorded samples, and NVIDIA has one outside report (a unified-memory DGX Spark; no discrete card yet). If you have either, run `gputop --json` and the live display and open an issue with what looks wrong. Pull requests are welcome, for those two platforms most of all; other ideas on the list are a multi-node view over several `gputop serve` endpoints, a built-in load generator and alert thresholds.
+Windows and NVIDIA each have outside reports now (an RTX 5090 on Windows, a unified-memory DGX Spark on Linux), but both are thin: no Windows numbers have been checked against another tool, and no AMD or Intel GPU has been tried on Windows. If you have either, run `gputop --json` and the live display and open an issue with what looks wrong. Pull requests are welcome, for those two platforms most of all; other ideas on the list are a multi-node view over several `gputop serve` endpoints, a built-in load generator and alert thresholds.
