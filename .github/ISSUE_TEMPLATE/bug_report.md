@@ -14,12 +14,19 @@ labels: bug
 - `gputop version`:
 - OS and version (and kernel on Linux):
 - GPU and driver (amdgpu, i915, xe, NVIDIA, Apple silicon, ...):
-- Running as root? yes / no
+- Running as root or with `--sudo`? yes / no
+- Terminal (for display problems): 
 
 **Output of `gputop --json`**
 (Replace the hostname and any process names you would rather not share.)
 
 ```json
+```
+
+**On Linux, output of `gputop debug`** (with `--sudo` if the problem only
+shows as root). It prints the raw fdinfo lines the numbers are computed from.
+
+```
 ```
 
 **If a number looks wrong, what does the system say?**

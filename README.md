@@ -5,9 +5,11 @@
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-`gputop` is `top` for GPUs: a terminal display, a one-shot text/JSON snapshot
-for scripts, and a small HTTP daemon with a JSON API and Prometheus metrics.
-One static Go binary, no cgo, no root.
+`gputop` is `top` for GPUs: an htop-style terminal display, a one-shot
+text/JSON snapshot for scripts, and a small HTTP daemon with a JSON API and
+Prometheus metrics. One static Go binary, no cgo. It needs no root, and says
+what it could not see without it; `--sudo` fills the gaps when you want them
+filled.
 
 Written by Jordan Koch.
 
@@ -59,12 +61,16 @@ The binary is self-contained: copy it to a server with `scp` and run it.
 
 | Command | What it does |
 | --- | --- |
-| `gputop` | Live display. `q` quit, `p` sort by GPU %, `m` sort by memory. Prints one plain snapshot instead if stdout is not a terminal. |
+| `gputop` | Live htop-style display (see below). `q` quit, `p` sort by GPU %, `m` sort by memory, `h` for every key. Prints one plain snapshot instead if stdout is not a terminal. |
 | `gputop --once` | One plain-text snapshot (two samples one interval apart, so rates exist), then exit. |
 | `gputop --json` | The same snapshot as JSON. This is the form to use over ssh. |
 | `gputop load [--addr host:port]` | Prints `gpu load average: a, b, c` on stdout. Asks a local `gputop serve` if one answers; otherwise samples for 3 seconds. Where the figures came from, and over what window, goes to stderr. |
 | `gputop serve [--addr 127.0.0.1:9400]` | Samples continuously and serves the HTTP API. |
 | `gputop version` | Prints the version. |
+| `gputop debug` | Linux: prints the raw `drm-*` fdinfo lines of every visible GPU client. Attach it to bug reports. |
+
+`--sudo` works with every command: it re-runs gputop through `sudo` for
+complete data. See [Running as root](#running-as-root).
 
 `--interval` (default `1s`) sets the sampling interval for the live display,
 snapshots and `serve`.
@@ -83,6 +89,124 @@ GPU 0  Apple M5 Pro (20-core GPU)  [Apple]  load 0.10, 0.10, 0.10  (util via ior
      489    0     1.3         n/a  Terminal
   (95 idle GPU clients not shown)
 ```
+
+## The live display
+
+`gputop` on a terminal draws a full-screen display modelled on htop. This is
+a real frame from an Apple M5 Pro in a 100x16 terminal (hostname and user
+replaced, one third-party application row removed):
+
+```
+  0[|||||||                                                                                    7.0%]
+Mem[|||||||||||||||||||||||||||                                                           18.4G/64G]
+    Apple M5 Pro (20-core GPU)  via ioreg  ▁▁▁
+  GPU load average: 0.08 0.08 0.08  window 3s  user  example-host  gputop 0.2.0
+    PID USER      GPU  GPU%     MEM      TIME COMMAND
+    175 _windows…   0   2.0     n/a   7:40:14 /System/Library/PrivateFrameworks/SkyLight.framework/R
+    489 alice       0   1.3     n/a  14:13.60 /System/Applications/Utilities/Terminal.app/Contents/M
+
+
+
+
+
+
+99 idle clients hidden (t shows them) | per-process GPU % is an estimate from accumulated GPU time …
+F1Help  F3SearchF4FilterF5Idle  F6SortByF10Quit
+```
+
+From top to bottom:
+
+- **Meters**, one block per GPU: utilisation (`0[||||   7.0%]`, labelled with
+  the GPU index), `Mem[...]` for dedicated memory and `Shr[...]` for shared
+  memory when the platform reports it. Bars are green below 60 %, yellow from
+  60 % and red from 85 %. Under them: the GPU's name, temperature and power
+  when known, where the utilisation figure comes from, and a sparkline of
+  recent utilisation. With two or more GPUs and at least 100 columns the
+  blocks sit side by side in two columns, as htop does with CPUs.
+- **Status line**: `GPU load average: 1m 5m 15m`, the sampling window the
+  averages cover, `root` or `user`, the host, and any active filter, user
+  filter or `PAUSED`.
+- **Process table** with a highlighted header (the sort column stands out)
+  and a selection bar: `PID`, `USER`, `GPU` (index), `GPU%`, `MEM`, `TIME`,
+  `COMMAND`. `TIME` is GPU time, not CPU time: what the process's open GPU
+  clients have accumulated. Narrow terminals drop `TIME` (below 72 columns)
+  and then `USER` (below 60); columns with no data on a platform are left
+  out. Clients that are idle and hold no memory are hidden until you press
+  `t`.
+- **Notes line**: what is partial or estimated on this machine, on one line,
+  cut with an ellipsis.
+- **Key bar**: `F1Help F3Search F4Filter F5Idle F6SortBy F10Quit`; it becomes
+  the prompt while you type a search or filter.
+
+Nothing is ever drawn outside the terminal; the size is re-read every frame,
+so resizing just works. There is no mouse support.
+
+| Key | Action |
+| --- | --- |
+| `Up` `Down` `PgUp` `PgDn` `Home` `End` | Move the selection; the table scrolls with it |
+| `P` `M` `N` (or `p` `m` `n`) | Sort by GPU %, memory, PID |
+| `<` `>` or `F6` | Previous / next sort column (GPU %, MEM, PID, USER, TIME, COMMAND) |
+| `I` | Invert the sort order |
+| `/` or `F3` | Incremental search by command. `F3` again: next match. `Enter` keeps the selection, `Esc` returns to where you were |
+| `\` or `F4` | Filter by command as you type. `Enter` keeps the filter, `Esc` clears it |
+| `u` | Show only one user's processes; each press moves to the next user, then back to everyone |
+| `t` or `F5` | Show or hide idle GPU clients |
+| `Space` | Pause / resume the display. Sampling continues, so the load averages stay true |
+| `h` `?` or `F1` | Help overlay; any key closes it |
+| `q` `F10` or `Ctrl-C` | Quit |
+
+Searching and filtering match the command line case-insensitively. Arrow and
+function keys are decoded from both the CSI and SS3 escape forms, so they work
+whether or not the terminal is in application-cursor mode.
+
+## Running as root
+
+gputop never needs root. Without it, some things are invisible, and the
+output says so (`"partial": true`, `"privileged": false`, and a note). With
+it, they are filled in:
+
+| Platform | What root adds | Verified |
+| --- | --- | --- |
+| Linux, Intel (i915) | Every user's GPU clients: per-process GPU %, memory, GPU time. Utilisation is measured from fdinfo engine time (`"utilization_source": "fdinfo"`) instead of the RC6 upper bound. `partial` becomes `false`. | Yes, on hardware: see below |
+| Linux, AMD (amdgpu) | Every user's GPU clients and their memory. `partial` becomes `false`. Per-process GPU % only if the driver exposes engine time for the workload. | Yes, on hardware: see below |
+| Linux, NVIDIA | Nothing: `nvidia-smi` already sees all processes. | Not run on hardware |
+| macOS | GPU power, from `powermetrics --samplers gpu_power`. No temperature: on Apple silicon `powermetrics` has no `smc` sampler. Everything else is already complete without root. | **Fixture-tested only; not run on hardware** (no root was available on the test Mac) |
+| Windows | Nothing yet. `privileged` reports whether the token is elevated. | Not run on hardware |
+
+What the two Linux test machines showed, same binary, seconds apart:
+
+| | unprivileged | `sudo` |
+| --- | --- | --- |
+| Intel Core Ultra (i915): `partial` | `true` (657 of 765 processes unreadable) | `false` |
+| processes listed | 1 (the only one owned by the invoking user) | 27, owned by two users, each with GPU %, memory and GPU time |
+| utilisation | 53.6 % from `rc6` (upper bound) | 13.5 % from `fdinfo`; the per-process figures summed to 13.5 % |
+| AMD Radeon 860M (amdgpu): `partial` | `true` (395 of 433 unreadable) | `false` |
+| processes listed | 0 | 2, holding 5.1 GiB and 613 MiB (sysfs: 5.7 GiB of GTT and VRAM in use) |
+| per-process GPU % | - | `null`: on that machine (kernel 7.0) amdgpu's fdinfo had no `drm-engine-*` lines for those clients although `gpu_busy_percent` read 100. gputop reports "unknown" and says so in a note rather than printing 0 |
+
+### `--sudo`
+
+```
+gputop --sudo                # the live display, as root
+gputop --sudo --json         # a complete snapshot
+gputop serve --sudo          # the daemon, as root, loopback only
+```
+
+`--sudo` replaces the process with `sudo -- /absolute/path/to/gputop <the
+same arguments without --sudo>`. sudo inherits the terminal and does its own
+prompting; gputop never reads, stores or passes on a password. The path is
+the running binary's own (`os.Executable`, symlinks resolved), there is no
+shell involved, and the environment is handed to sudo untouched for its
+policy to filter. If gputop is already root, `--sudo` does nothing. On
+Windows it prints how to open an elevated terminal instead.
+
+`gputop serve --sudo` is refused unless `--addr` is a loopback address: an
+unauthenticated HTTP daemon running as root should not be on the network.
+If you do want a root daemon on another address, that is your decision to
+make as the operator: start it as root yourself (`sudo gputop serve --addr
+...`, a systemd unit, ...), and read [SECURITY.md](SECURITY.md) first.
+Whenever gputop runs as root, everything it serves (process names, command
+lines, owners) covers every user on the machine.
 
 ## HTTP API
 
@@ -130,44 +254,48 @@ Field names are snake_case and stable. A value the platform cannot supply is
 | `gpus[].temperature_celsius`, `power_watts` | number or null | |
 | `gpus[].load` | object | This GPU's `load1`, `load5`, `load15`. |
 | `processes[].pid`, `name`, `gpu_index` | | One entry per process per GPU. |
-| `processes[].gpu_percent` | number or null | Share of the GPU over the last interval. |
+| `processes[].gpu_percent` | number or null | Share of the GPU over the last interval. `null` means unknown, which is not the same as 0. |
 | `processes[].memory_bytes` | integer or null | |
+| `processes[].user` | string or null | Owner (name, or numeric id if it has no name). |
+| `processes[].command` | string | Full command line where the platform gives it (Linux, macOS), otherwise the same as `name`. Control characters are replaced by spaces. |
+| `processes[].gpu_time_seconds` | number or null | GPU time accumulated by the process's currently open GPU clients. |
 | `partial` | boolean | `true` when some processes could not be inspected (normally: other users' processes, not running as root). |
+| `privileged` | boolean | `true` when gputop runs as root (Linux, macOS) or with an elevated token (Windows). |
 | `notes` | string[] | Plain statements of what is estimated or unavailable on this machine. |
 
-A real snapshot from an Apple M5 Pro (hostname replaced; the process list,
-97 entries on that machine, cut to three):
+A real snapshot from an Apple M5 Pro (hostname and user replaced; the process
+list, 102 entries on that machine, cut to three):
 
 ```json
 {
   "host": "example-host",
   "platform": "darwin/arm64",
-  "version": "0.1.0",
-  "timestamp": "2026-12-31T20:49:16.432872Z",
+  "version": "0.2.0",
+  "timestamp": "2027-01-01T00:41:28.644132Z",
   "interval_seconds": 1,
-  "window_seconds": 1.029591417,
+  "window_seconds": 1.083024875,
   "load": {
-    "load1": 0.13,
-    "load5": 0.13,
-    "load15": 0.13
+    "load1": 0.09,
+    "load5": 0.09,
+    "load15": 0.09
   },
   "gpus": [
     {
       "index": 0,
       "name": "Apple M5 Pro (20-core GPU)",
       "vendor": "Apple",
-      "utilization_percent": 13,
+      "utilization_percent": 9,
       "utilization_source": "ioreg",
-      "memory_used_bytes": 1490157568,
+      "memory_used_bytes": 943063040,
       "memory_total_bytes": 68719476736,
       "shared_memory_used_bytes": null,
       "shared_memory_total_bytes": null,
       "temperature_celsius": null,
       "power_watts": null,
       "load": {
-        "load1": 0.13,
-        "load5": 0.13,
-        "load15": 0.13
+        "load1": 0.09,
+        "load5": 0.09,
+        "load15": 0.09
       }
     }
   ],
@@ -176,70 +304,87 @@ A real snapshot from an Apple M5 Pro (hostname replaced; the process list,
       "pid": 175,
       "name": "WindowServer",
       "gpu_index": 0,
-      "gpu_percent": 8.03,
-      "memory_bytes": null
+      "gpu_percent": 3.23,
+      "memory_bytes": null,
+      "user": "_windowserver",
+      "command": "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+      "gpu_time_seconds": 27614.49
     },
     {
       "pid": 489,
       "name": "Terminal",
       "gpu_index": 0,
-      "gpu_percent": 0.95,
-      "memory_bytes": null
+      "gpu_percent": 1.57,
+      "memory_bytes": null,
+      "user": "alice",
+      "command": "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+      "gpu_time_seconds": 853.55
     },
     {
       "pid": 529,
       "name": "Finder",
       "gpu_index": 0,
       "gpu_percent": 0,
-      "memory_bytes": null
+      "memory_bytes": null,
+      "user": "alice",
+      "command": "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+      "gpu_time_seconds": 0.16
     }
   ],
   "partial": false,
+  "privileged": false,
   "notes": [
     "per-process GPU % is an estimate from accumulated GPU time in the I/O registry; per-process GPU memory is not available on macOS",
-    "temperature and power need root (powermetrics) on macOS and are not reported",
+    "GPU power needs root on macOS (run `gputop --sudo`); GPU temperature is not available",
     "memory total is system RAM: Apple silicon GPUs share unified memory"
   ]
 }
 ```
 
+New fields are only ever added; existing ones keep their names and meaning.
+`privileged`, `user`, `command` and `gpu_time_seconds` arrived in 0.2.0.
+
 ## Platform support
 
 | Platform | GPU utilisation | Memory | Temp / power | Per-process | Status |
 | --- | --- | --- | --- | --- | --- |
-| macOS, Apple silicon | yes | used; total is system RAM | no (needs root) | GPU % (estimate); no memory | Run on real hardware (M5 Pro) |
-| Linux, AMD (amdgpu) | yes | VRAM and GTT | yes (hwmon) | GPU % and memory, own processes only without root | Run on real hardware (Radeon 860M): utilisation, memory, temperature and power agree with sysfs. Per-process path fixture-tested only (no readable GPU client on the test machine) |
-| Linux, Intel (i915) | yes, see limits below | no | no | GPU % and memory, own processes only without root | Run on real hardware (Core Ultra, Arc graphics): the RC6 figure agrees with the raw sysfs counters. The fdinfo path (utilisation and per-process) is fixture-tested only, for the same reason |
-| Linux, Intel (xe) | from fdinfo, own processes only without root | no | no | as i915 | Fixture-tested only |
-| Linux, NVIDIA | yes (`nvidia-smi`) | yes | yes | memory of compute apps; no GPU % | Fixture-tested only: no NVIDIA hardware was available |
-| Windows (AMD, Intel, NVIDIA) | yes | dedicated and shared | no (NVIDIA: via `nvidia-smi`) | GPU % and dedicated memory | **Builds and is fixture-tested; not yet run on real hardware** |
+| macOS, Apple silicon | yes | used; total is system RAM | power as root only; no temperature | GPU % (estimate), GPU time, user, command; no memory | Run on real hardware (M5 Pro) unprivileged. The root-only power reading is fixture-tested only |
+| Linux, AMD (amdgpu) | yes | VRAM and GTT | yes (hwmon) | memory, user, command; GPU % when the driver exposes engine time. Own processes only without root | Run on real hardware (Radeon 860M), unprivileged and as root. Utilisation, memory, temperature and power agree with sysfs. Per-process GPU % is fixture-tested only: the driver exposed no engine time there |
+| Linux, Intel (i915) | yes, see limits below | no | no | GPU %, memory, GPU time, user, command. Own processes only without root | Run on real hardware (Core Ultra, Arc graphics), unprivileged and as root: both the RC6 and the fdinfo paths |
+| Linux, Intel (xe) | from fdinfo, own processes only without root | no | no | as i915, without GPU time | Fixture-tested only |
+| Linux, NVIDIA | yes (`nvidia-smi`) | yes | yes | memory of compute apps, user, command; no GPU % | Fixture-tested only: no NVIDIA hardware was available |
+| Windows (AMD, Intel, NVIDIA) | yes | dedicated and shared | no (NVIDIA: via `nvidia-smi`) | GPU % and dedicated memory; no user or command line | **Builds and is fixture-tested; not yet run on real hardware** (CI on `windows-latest` runs `gputop --json` as a smoke test, on a runner that may have no GPU) |
 
 Honest limitations:
 
-- **No root, ever.** Everything here works as an ordinary user, and the price
-  is stated in the output rather than hidden: `partial` and `notes`.
+- **Root is optional, and its absence is reported, not hidden**: `partial`,
+  `privileged` and `notes`. See [Running as root](#running-as-root).
 - **Linux per-process data covers only processes you may read.** DRM fdinfo
   lives in `/proc/<pid>/fdinfo`, which is readable by the process owner and
-  root. On both Linux test machines the GPU work belonged to other users, so
-  the process table was empty and `partial` was `true`. Run as the user that
-  owns the workload (or as root) to see it.
-- **Intel utilisation has two sources and neither is exact.** When every
-  process is readable, utilisation is summed from fdinfo engine time
+  root. Run as the user that owns the workload, or use `--sudo`.
+- **Intel utilisation has two sources.** When every process is readable (as
+  root), utilisation is summed from fdinfo engine time
   (`"utilization_source": "fdinfo"`). Otherwise on i915 it is the fraction of
   time the GPU was *not* in the RC6 idle state (`"rc6"`), which covers all
   users but is an upper bound on busy time: a GPU that is awake is not
-  necessarily working. On xe, or where RC6 residency is unreadable, it is the
-  fdinfo sum of visible processes, a lower bound. `notes` says which applied.
+  necessarily working. On the test machine, in runs seconds apart, RC6 gave
+  53.6 % where fdinfo as root gave 13.5 %. On xe, or where RC6 residency is unreadable,
+  it is the fdinfo sum of visible processes, a lower bound. `notes` says
+  which applied.
+- **amdgpu may not expose per-process engine time.** Where it does not,
+  `gpu_percent` is `null` and the live display shows `n/a`.
 - **Integrated AMD GPUs** report a small `memory_total_bytes` (the VRAM
   carve-out); what applications actually use shows up as shared memory.
-- **macOS process names** come from the I/O registry and are cut at 16
-  characters. Intel Macs are untested.
+- **macOS process names** (`name`) come from the I/O registry and are cut at
+  16 characters; `command` has the full command line. Intel Macs are
+  untested.
 - **GPU names on Linux** are vendor, driver and PCI ids
   (`AMD amdgpu [1002:1114]`): no PCI database is shipped.
 - **Windows** code compiles, is vetted and its counter parsing is tested
-  against a hand-written fixture, but it has never executed on a Windows
-  machine. CI on `windows-latest` is its first real run. Treat it as untested
-  until someone reports otherwise.
+  against a hand-written fixture, but it has never been run against a real
+  GPU. That includes the console handling of the live display (virtual
+  terminal input and output modes). Treat it as untested until someone
+  reports otherwise.
 
 ## How the numbers are obtained
 
@@ -252,7 +397,11 @@ array with `accumulatedGPUTime` in nanoseconds; the growth of that counter
 between two samples, divided by wall-clock time, is the per-process GPU %. On
 the test machine the per-process figures summed to within about one point of
 the device utilisation, but Apple does not document these keys, so the figure
-is labelled an estimate. `powermetrics` is not used because it needs root.
+is labelled an estimate. Owners and command lines come from one
+`ps -axo pid=,user=,command=` per sample. As root only, a background
+goroutine runs `powermetrics --samplers gpu_power -n 1 -i 1000` and the
+latest `GPU Power: N mW` line becomes `power_watts`; a slow or failing
+powermetrics never delays a sample, it just leaves the value `null`.
 
 **Linux, amdgpu.** sysfs under `/sys/class/drm/cardN/device`:
 `gpu_busy_percent`, `mem_info_vram_{used,total}`,
@@ -263,7 +412,11 @@ is labelled an estimate. `powermetrics` is not used because it needs root.
 every readable process, `/proc/<pid>/fdinfo/<fd>` lines `drm-driver`,
 `drm-pdev`, `drm-client-id`, `drm-engine-<name>: <ns> ns` (i915, amdgpu),
 `drm-cycles-<name>` / `drm-total-cycles-<name>` (xe) and `drm-total-*` /
-`drm-memory-*`. Clients are deduplicated by device and `drm-client-id`. A
+`drm-memory-*` (amdgpu's `cpu` region is left out: it is buffers sitting in
+plain system memory, and counting it made one process appear to hold more
+than the whole GPU had in use). Owner and command line come from
+`/proc/<pid>/status` and `/proc/<pid>/cmdline`, which are world-readable.
+Clients are deduplicated by device and `drm-client-id`. A
 process's GPU % is the sum of its engine-time deltas over the interval,
 capped at 100. Whole-GPU utilisation from fdinfo is, per engine, the sum over
 clients capped at 100 %, then the busiest engine: engines run in parallel, so
@@ -302,7 +455,7 @@ is exactly the kernel formula.
 ## Security
 
 `gputop serve` has no authentication and its process list reveals what is
-running. It listens on loopback unless told otherwise, rejects non-`GET`
+running, including full command lines. It listens on loopback unless told otherwise, rejects non-`GET`
 requests, sends no CORS headers, and, while bound to loopback, refuses
 requests whose `Host` header is not a loopback name (DNS rebinding). If you
 bind it to a routable address, put it behind a firewall or an authenticating
