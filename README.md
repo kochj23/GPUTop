@@ -464,3 +464,7 @@ reverse proxy. See [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. Copyright (c) 2026 Jordan Koch. See [LICENSE](LICENSE).
+
+## Help wanted
+
+The NVIDIA path and the Windows port have only ever seen recorded samples. If you have either, run `gputop --json` and the live display and open an issue with what looks wrong. Pull requests are welcome, for those two platforms most of all; other ideas on the list are a multi-node view over several `gputop serve` endpoints, a built-in load generator and alert thresholds.
