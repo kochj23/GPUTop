@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"time"
@@ -11,10 +12,37 @@ import (
 // historyLen is how many utilisation samples are kept per GPU for sparklines.
 const historyLen = 120
 
+// What one sample may claim. A load average that quietly treats "I was not
+// looking" as "it was idle" invites bad placement decisions, so:
+//
+//   - a reading vouches for at most maxSampleIntervals of elapsed time; the
+//     rest of a longer gap (a suspended laptop, a hung driver call) is
+//     unobserved;
+//   - a reading with no utilisation source is unobserved, not zero;
+//   - averages from different utilisation sources are never mixed: when the
+//     source changes (say from an upper bound to a measurement) the average
+//     restarts.
+//
+// Unobserved time lowers Coverage instead of the load.
+const (
+	maxSampleIntervals = 3
+	// A note is added when less than this much of the last minute is
+	// covered, once sampling has run long enough that start-up is not the
+	// reason (window_seconds already tells that story).
+	coverageNoteBelow = 0.9
+	coverageNoteAfter = 5 * time.Minute
+)
+
 // GPU is a collector GPU plus its load average.
 type GPU struct {
 	collect.GPU
 	Load Load `json:"load"`
+	// Coverage is how much of each averaging window is backed by samples
+	// from the current utilisation source, 0..1 per period.
+	Coverage Load `json:"load_coverage"`
+	// UtilizationAgeSeconds is the time since this GPU last gave a
+	// utilisation reading; null if it never has.
+	UtilizationAgeSeconds *float64 `json:"utilization_age_seconds"`
 }
 
 // Snapshot is the complete state at one sample. Its JSON form is the
@@ -53,6 +81,8 @@ type Monitor struct {
 	last    time.Time
 	window  time.Duration
 	avgs    []*Average
+	sources []string    // utilisation source behind each average
+	seen    []time.Time // last utilisation reading per GPU
 	history [][]float64
 	snap    Snapshot
 }
@@ -93,10 +123,25 @@ func (m *Monitor) Step(now time.Time) Snapshot {
 
 	for len(m.avgs) < len(r.GPUs) {
 		m.avgs = append(m.avgs, NewAverage())
+		m.sources = append(m.sources, "")
+		m.seen = append(m.seen, time.Time{})
 		m.history = append(m.history, nil)
 	}
+	observed := min(dt, maxSampleIntervals*m.interval)
+	for i := range m.avgs {
+		if i >= len(r.GPUs) || r.GPUs[i].UtilizationSource == collect.SourceNone {
+			m.avgs[i].Skip(dt)
+			continue
+		}
+		g := r.GPUs[i]
+		if !m.seen[i].IsZero() && m.sources[i] != g.UtilizationSource {
+			m.avgs[i] = NewAverage()
+		}
+		m.sources[i], m.seen[i] = g.UtilizationSource, now
+		m.avgs[i].Skip(dt - observed)
+		m.avgs[i].Update(g.UtilizationPercent/100, observed)
+	}
 	for i, g := range r.GPUs {
-		m.avgs[i].Update(g.UtilizationPercent/100, dt)
 		h := append(m.history[i], g.UtilizationPercent)
 		if len(h) > historyLen {
 			h = h[len(h)-historyLen:]
@@ -137,7 +182,16 @@ func (m *Monitor) build(r collect.Reading, now time.Time) Snapshot {
 	for i, g := range r.GPUs {
 		g.UtilizationPercent = roundTo(g.UtilizationPercent, percentDecimals)
 		load := m.avgs[i].Load().rounded()
-		s.GPUs = append(s.GPUs, GPU{GPU: g, Load: load})
+		cov := m.avgs[i].Coverage().rounded()
+		var age *float64
+		if !m.seen[i].IsZero() {
+			a := roundTo(now.Sub(m.seen[i]).Seconds(), percentDecimals)
+			age = &a
+		}
+		if m.window >= coverageNoteAfter && cov.Load1 < coverageNoteBelow {
+			s.Notes = append(s.Notes, fmt.Sprintf("GPU %d: only %.0f%% of the last minute was observed (a sampling gap, no utilisation reading, or a change of utilisation source); its load average is incomplete, not low", g.Index, cov.Load1*100))
+		}
+		s.GPUs = append(s.GPUs, GPU{GPU: g, Load: load, Coverage: cov, UtilizationAgeSeconds: age})
 		s.Load = s.Load.add(load)
 		s.History = append(s.History, append([]float64(nil), m.history[i]...))
 	}

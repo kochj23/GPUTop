@@ -39,6 +39,9 @@ type GPULoadItem struct {
 	Index int          `json:"index"`
 	Name  string       `json:"name"`
 	Load  monitor.Load `json:"load"`
+	// Coverage and UtilizationAgeSeconds: see monitor.GPU.
+	Coverage              monitor.Load `json:"load_coverage"`
+	UtilizationAgeSeconds *float64     `json:"utilization_age_seconds"`
 }
 
 type gpusReply struct {
@@ -105,7 +108,10 @@ func Handler(snapshot func() monitor.Snapshot, localOnly bool) http.Handler {
 			WindowSeconds: s.WindowSeconds, Load: s.Load, GPUs: []GPULoadItem{},
 		}
 		for _, g := range s.GPUs {
-			reply.GPUs = append(reply.GPUs, GPULoadItem{Index: g.Index, Name: g.Name, Load: g.Load})
+			reply.GPUs = append(reply.GPUs, GPULoadItem{
+				Index: g.Index, Name: g.Name, Load: g.Load,
+				Coverage: g.Coverage, UtilizationAgeSeconds: g.UtilizationAgeSeconds,
+			})
 		}
 		writeJSON(w, reply)
 	})
@@ -204,12 +210,20 @@ func Metrics(s monitor.Snapshot) string {
 		floatOf(func(g monitor.GPU) *float64 { return g.TemperatureCelsius }))
 	family("gputop_gpu_power_watts", "GPU power draw.",
 		floatOf(func(g monitor.GPU) *float64 { return g.PowerWatts }))
-	family("gputop_gpu_load1", "GPU load average over 1 minute (1.0 = one GPU fully busy).",
+	family("gputop_gpu_load1", "GPU load average over 1 minute: smoothed utilisation, 1.0 = one GPU fully busy. Not a queue length.",
 		always(func(g monitor.GPU) float64 { return g.Load.Load1 }))
 	family("gputop_gpu_load5", "GPU load average over 5 minutes.",
 		always(func(g monitor.GPU) float64 { return g.Load.Load5 }))
 	family("gputop_gpu_load15", "GPU load average over 15 minutes.",
 		always(func(g monitor.GPU) float64 { return g.Load.Load15 }))
+	family("gputop_gpu_load1_coverage", "Fraction of the 1 minute window backed by samples, 0..1.",
+		always(func(g monitor.GPU) float64 { return g.Coverage.Load1 }))
+	family("gputop_gpu_load5_coverage", "Fraction of the 5 minute window backed by samples, 0..1.",
+		always(func(g monitor.GPU) float64 { return g.Coverage.Load5 }))
+	family("gputop_gpu_load15_coverage", "Fraction of the 15 minute window backed by samples, 0..1.",
+		always(func(g monitor.GPU) float64 { return g.Coverage.Load15 }))
+	family("gputop_gpu_utilization_age_seconds", "Seconds since this GPU last gave a utilisation reading.",
+		floatOf(func(g monitor.GPU) *float64 { return g.UtilizationAgeSeconds }))
 
 	single := func(name, help string, v float64) {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, formatFloat(v))

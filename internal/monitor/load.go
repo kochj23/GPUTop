@@ -49,6 +49,15 @@ func (a *ewma) update(u float64, dt time.Duration) {
 	a.weight = a.weight*e + (1 - e)
 }
 
+// skip ages the average over a stretch in which nothing was observed. Both
+// terms decay, so the value holds while the weight drops: the gap is never
+// counted as idle time, and the samples that follow it count for more.
+func (a *ewma) skip(dt time.Duration) {
+	e := math.Exp(-dt.Seconds() / a.period.Seconds())
+	a.load *= e
+	a.weight *= e
+}
+
 func (a *ewma) value() float64 {
 	if a.weight == 0 {
 		return 0
@@ -74,6 +83,22 @@ func (a *Average) Update(utilization float64, dt time.Duration) {
 	for i := range a.avgs {
 		a.avgs[i].update(utilization, dt)
 	}
+}
+
+// Skip records dt of time with no utilisation reading.
+func (a *Average) Skip(dt time.Duration) {
+	if dt <= 0 {
+		return
+	}
+	for i := range a.avgs {
+		a.avgs[i].skip(dt)
+	}
+}
+
+// Coverage is the fraction (0..1) of each averaging window that is backed by
+// real samples: low just after start, after a gap, or after a restart.
+func (a *Average) Coverage() Load {
+	return Load{a.avgs[0].weight, a.avgs[1].weight, a.avgs[2].weight}
 }
 
 // Load returns the current averages.

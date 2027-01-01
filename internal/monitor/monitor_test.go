@@ -186,3 +186,110 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 		t.Errorf("temperature_celsius = %s, want null", gpus[0]["temperature_celsius"])
 	}
 }
+
+// scripted is a one-GPU collector whose reading the test changes as it goes.
+type scripted struct {
+	util   float64
+	source string
+	absent bool
+}
+
+func (c *scripted) read() collect.Reading {
+	if c.absent {
+		return collect.Reading{}
+	}
+	return collect.Reading{GPUs: []collect.GPU{{Name: "Fake", UtilizationPercent: c.util, UtilizationSource: c.source}}}
+}
+
+// busyFor runs a monitor at one sample a second for the given time.
+func busyFor(c *scripted, d time.Duration) (*Monitor, time.Time, Snapshot) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m := New(c.read, time.Second, "h", "v")
+	m.Prime(now)
+	var s Snapshot
+	for range int(d / time.Second) {
+		now = now.Add(time.Second)
+		s = m.Step(now)
+	}
+	return m, now, s
+}
+
+func TestCoverageGrowsWithSampling(t *testing.T) {
+	c := &scripted{util: 100, source: collect.SourceBusyFile}
+	_, _, s := busyFor(c, 20*time.Minute)
+	g := s.GPUs[0]
+	if !near(g.Coverage.Load1, 1, 1e-3) || g.Coverage.Load15 > 0.75 || g.Coverage.Load15 < 0.7 {
+		t.Errorf("coverage after 20 min = %+v, want ~1 and ~0.74", g.Coverage)
+	}
+	if g.UtilizationAgeSeconds == nil || *g.UtilizationAgeSeconds != 0 {
+		t.Errorf("age of a fresh reading = %v, want 0", g.UtilizationAgeSeconds)
+	}
+	if len(s.Notes) != 0 {
+		t.Errorf("fully observed GPU got notes: %v", s.Notes)
+	}
+}
+
+func TestMissingReadingIsNotIdle(t *testing.T) {
+	for name, lose := range map[string]func(*scripted){
+		"no source":  func(c *scripted) { c.util, c.source = 0, collect.SourceNone },
+		"gpu absent": func(c *scripted) { c.absent = true },
+	} {
+		c := &scripted{util: 100, source: collect.SourceBusyFile}
+		m, now, _ := busyFor(c, 10*time.Minute)
+		lose(c)
+		var s Snapshot
+		for range 120 {
+			now = now.Add(time.Second)
+			s = m.Step(now)
+		}
+		if c.absent {
+			// The GPU is gone from the snapshot; bring it back to look at it.
+			c.absent = false
+			c.source = collect.SourceNone
+			now = now.Add(time.Second)
+			s = m.Step(now)
+		}
+		g := s.GPUs[0]
+		if !near(g.Load.Load1, 1, 1e-3) {
+			t.Errorf("%s: load1 = %v after two unobserved minutes; a gap must not read as idle", name, g.Load.Load1)
+		}
+		if g.Coverage.Load1 > 0.15 {
+			t.Errorf("%s: coverage1 = %v, want it to have dropped", name, g.Coverage.Load1)
+		}
+		if g.UtilizationAgeSeconds == nil || *g.UtilizationAgeSeconds < 120 {
+			t.Errorf("%s: age = %v, want >= 120", name, g.UtilizationAgeSeconds)
+		}
+		if len(s.Notes) != 1 {
+			t.Errorf("%s: want one coverage note, got %v", name, s.Notes)
+		}
+	}
+}
+
+func TestLongGapIsNotFilledWithTheNextSample(t *testing.T) {
+	c := &scripted{util: 100, source: collect.SourceBusyFile}
+	m, now, _ := busyFor(c, 15*time.Minute)
+	c.util = 0
+	s := m.Step(now.Add(10 * time.Minute)) // e.g. the machine slept
+	g := s.GPUs[0]
+	// The idle sample vouches for three intervals, not ten minutes: the
+	// 15 minute figure still reflects the busy quarter hour before the gap.
+	if g.Load.Load15 < 0.95 {
+		t.Errorf("load15 = %v; one idle sample after a gap rewrote ten unobserved minutes", g.Load.Load15)
+	}
+	if g.Coverage.Load1 > 0.1 {
+		t.Errorf("coverage1 = %v, want close to 0 after a ten minute gap", g.Coverage.Load1)
+	}
+}
+
+func TestSourceChangeRestartsTheAverage(t *testing.T) {
+	c := &scripted{util: 90, source: collect.SourceRC6}
+	m, now, _ := busyFor(c, 10*time.Minute)
+	c.util, c.source = 10, collect.SourceFdinfo
+	g := m.Step(now.Add(time.Second)).GPUs[0]
+	if !near(g.Load.Load1, 0.1, 1e-9) || !near(g.Load.Load15, 0.1, 1e-9) {
+		t.Errorf("load after source change = %+v, want 0.10 throughout (no mixing of sources)", g.Load)
+	}
+	if g.Coverage.Load1 > 0.05 {
+		t.Errorf("coverage1 = %v, want near 0 right after a restart", g.Coverage.Load1)
+	}
+}

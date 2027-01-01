@@ -39,6 +39,39 @@ gpu load average: 0.42, 0.31, 0.12
   carries `window_seconds` so a real 15-minute figure can be told from a
   20-second one, and `gputop serve` exists to keep the history running.
 
+### What the number is not
+
+**It is smoothed utilisation, not queued demand.** The Unix CPU load average
+counts tasks that are running *or waiting*, so it can read 40 on a 32-core
+machine and tell you work is queuing. A GPU exposes no run queue, so this
+figure is an average of "how busy was the card", capped at 1.00 per GPU. The
+time constants match `uptime`; the meaning does not. A load of 1.00 says the
+GPU was saturated. It cannot tell one job that fills the card from five jobs
+waiting behind each other. Use it to answer "is this GPU free?", not "how
+much more work is waiting for it?".
+
+**A gap is not idle time.** Three rules keep a missing observation from
+looking like spare capacity:
+
+- A sample vouches for at most three sampling intervals. If gputop was not
+  looking for longer (the machine slept, a driver call hung), the rest of the
+  gap is unobserved and is left out of the average rather than filled with
+  the next reading.
+- A reading with no utilisation figure (`"utilization_source": "none"`, or a
+  GPU missing from the sample) is unobserved, not zero.
+- Averages from different utilisation sources are never mixed. If the source
+  changes, for example from the RC6 upper bound to measured engine time, the
+  average for that GPU restarts instead of showing a workload that seems to
+  vanish.
+
+Every GPU therefore carries two more fields next to its load:
+`load_coverage` (per period, the fraction of the window backed by real
+samples from the current source, 0..1) and `utilization_age_seconds` (how
+long since that GPU last gave a reading). A load of 0.10 with a coverage of
+0.05 is a guess; with a coverage of 1.00 it is a measurement. When less than
+90 % of the last minute is covered on a long-running sampler, a note says so.
+Check both before using the load for placement or alerting.
+
 ## Install
 
 Requires Go 1.26 or later to build.
@@ -169,7 +202,7 @@ it, they are filled in:
 | --- | --- | --- |
 | Linux, Intel (i915) | Every user's GPU clients: per-process GPU %, memory, GPU time. Utilisation is measured from fdinfo engine time (`"utilization_source": "fdinfo"`) instead of the RC6 upper bound. `partial` becomes `false`. | Yes, on hardware: see below |
 | Linux, AMD (amdgpu) | Every user's GPU clients and their memory. `partial` becomes `false`. Per-process GPU % only if the driver exposes engine time for the workload. | Yes, on hardware: see below |
-| Linux, NVIDIA | Nothing: `nvidia-smi` already sees all processes. | Not run on hardware |
+| Linux, NVIDIA | Nothing: `nvidia-smi` already sees all processes. | Unprivileged run reported by an outside tester on a DGX Spark (GB10, Linux arm64, 0.2.0): snapshot, JSON, `load`, `serve` and `/metrics` worked, and the load average tracked a 95-second CUDA load and its decay. Root not tried; discrete NVIDIA cards not yet reported |
 | macOS | GPU power, from `powermetrics --samplers gpu_power`. No temperature: on Apple silicon `powermetrics` has no `smc` sampler. Everything else is already complete without root. | **Fixture-tested only; not run on hardware** (no root was available on the test Mac) |
 | Windows | Nothing yet. `privileged` reports whether the token is elevated. | Not run on hardware |
 
@@ -218,7 +251,7 @@ lines, owners) covers every user on the machine.
 | `/api/v1/snapshot` | Everything (schema below). |
 | `/api/v1/gpus` | `timestamp` and `gpus`. |
 | `/api/v1/processes` | `timestamp`, `partial`, `processes`, `notes`. |
-| `/api/v1/load` | `timestamp`, `interval_seconds`, `window_seconds`, host `load`, and per-GPU `index`/`name`/`load`. |
+| `/api/v1/load` | `timestamp`, `interval_seconds`, `window_seconds`, host `load`, and per-GPU `index`/`name`/`load`/`load_coverage`/`utilization_age_seconds`. |
 | `/healthz` | `{"status": "ok"}` |
 | `/metrics` | Prometheus text format. |
 
@@ -227,7 +260,8 @@ Prometheus metrics, labelled `gpu` (index), `name`, `vendor`:
 `gputop_gpu_memory_total_bytes`, `gputop_gpu_shared_memory_used_bytes`,
 `gputop_gpu_shared_memory_total_bytes`, `gputop_gpu_temperature_celsius`,
 `gputop_gpu_power_watts`, `gputop_gpu_load1`, `gputop_gpu_load5`,
-`gputop_gpu_load15`; and unlabelled `gputop_load1`, `gputop_load5`,
+`gputop_gpu_load15`, `gputop_gpu_load1_coverage`, `gputop_gpu_load5_coverage`,
+`gputop_gpu_load15_coverage`, `gputop_gpu_utilization_age_seconds`; and unlabelled `gputop_load1`, `gputop_load5`,
 `gputop_load15` (host total) and `gputop_window_seconds`. A metric whose value
 is unknown for a GPU is absent for that GPU, never zero.
 
@@ -252,7 +286,9 @@ Field names are snake_case and stable. A value the platform cannot supply is
 | `gpus[].memory_used_bytes`, `memory_total_bytes` | integer or null | Dedicated memory (VRAM; unified memory on Apple silicon). |
 | `gpus[].shared_memory_used_bytes`, `shared_memory_total_bytes` | integer or null | System memory used by the GPU (amdgpu GTT, Windows shared usage). On an integrated GPU this is where the real usage is. |
 | `gpus[].temperature_celsius`, `power_watts` | number or null | |
-| `gpus[].load` | object | This GPU's `load1`, `load5`, `load15`. |
+| `gpus[].load` | object | This GPU's `load1`, `load5`, `load15`. Smoothed utilisation, not queue length. |
+| `gpus[].load_coverage` | object | `load1`, `load5`, `load15`: the fraction (0..1) of each averaging window backed by real samples from the current utilisation source. Low after start, after a gap, or after the source changed. |
+| `gpus[].utilization_age_seconds` | number or null | Seconds since this GPU last gave a utilisation reading; `null` if it never has. |
 | `processes[].pid`, `name`, `gpu_index` | | One entry per process per GPU. |
 | `processes[].gpu_percent` | number or null | Share of the GPU over the last interval. `null` means unknown, which is not the same as 0. |
 | `processes[].memory_bytes` | integer or null | |
@@ -352,7 +388,7 @@ New fields are only ever added; existing ones keep their names and meaning.
 | Linux, AMD (amdgpu) | yes | VRAM and GTT | yes (hwmon) | memory, user, command; GPU % when the driver exposes engine time. Own processes only without root | Run on real hardware (Radeon 860M), unprivileged and as root. Utilisation, memory, temperature and power agree with sysfs. Per-process GPU % is fixture-tested only: the driver exposed no engine time there |
 | Linux, Intel (i915) | yes, see limits below | no | no | GPU %, memory, GPU time, user, command. Own processes only without root | Run on real hardware (Core Ultra, Arc graphics), unprivileged and as root: both the RC6 and the fdinfo paths |
 | Linux, Intel (xe) | from fdinfo, own processes only without root | no | no | as i915, without GPU time | Fixture-tested only |
-| Linux, NVIDIA | yes (`nvidia-smi`) | yes | yes | memory of compute apps, user, command; no GPU % | Fixture-tested only: no NVIDIA hardware was available |
+| Linux, NVIDIA | yes (`nvidia-smi`) | yes | yes | memory of compute apps, user, command; no GPU % | One outside report on real hardware (DGX Spark, GB10, Linux arm64, unified memory: the driver reports no GPU memory there, and a note says so). Discrete cards: fixture-tested only |
 | Windows (AMD, Intel, NVIDIA) | yes | dedicated and shared | no (NVIDIA: via `nvidia-smi`) | GPU % and dedicated memory; no user or command line | **Builds and is fixture-tested; not yet run on real hardware** (CI on `windows-latest` runs `gputop --json` as a smoke test, on a runner that may have no GPU) |
 
 Honest limitations:
@@ -467,4 +503,4 @@ MIT. Copyright (c) 2026 Jordan Koch. See [LICENSE](LICENSE).
 
 ## Help wanted
 
-The NVIDIA path and the Windows port have only ever seen recorded samples. If you have either, run `gputop --json` and the live display and open an issue with what looks wrong. Pull requests are welcome, for those two platforms most of all; other ideas on the list are a multi-node view over several `gputop serve` endpoints, a built-in load generator and alert thresholds.
+The Windows port has only ever seen recorded samples, and NVIDIA has one outside report (a unified-memory DGX Spark; no discrete card yet). If you have either, run `gputop --json` and the live display and open an issue with what looks wrong. Pull requests are welcome, for those two platforms most of all; other ideas on the list are a multi-node view over several `gputop serve` endpoints, a built-in load generator and alert thresholds.
