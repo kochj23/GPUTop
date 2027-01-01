@@ -107,16 +107,9 @@ func TestRenderFullWindowDropsCaveat(t *testing.T) {
 	}
 }
 
-func TestRenderColorHasSparkline(t *testing.T) {
-	out := strings.Join(Render(testSnapshot(), Options{Color: true, Width: 100}), "\n")
-	if !strings.Contains(out, "▁▂▄█") || !strings.Contains(out, "\x1b[") {
-		t.Errorf("colour output lacks sparkline or colour:\n%q", out)
-	}
-}
-
 func TestBar(t *testing.T) {
 	for pct, want := range map[float64]string{0: "[          ]", 50: "[|||||     ]", 100: "[||||||||||]", 250: "[||||||||||]", -5: "[          ]"} {
-		if got := bar(pct, 10, false); got != want {
+		if got := bar(pct, 10); got != want {
 			t.Errorf("bar(%v) = %q, want %q", pct, got, want)
 		}
 	}
@@ -133,19 +126,12 @@ func TestClip(t *testing.T) {
 	if got := clip("▁▂▃▄", 2); got != "▁▂" {
 		t.Errorf("clip counts bytes, not runes: %q", got)
 	}
+	// A wide character that does not fit is dropped, not half-drawn.
+	if got := clip("ab漢字", 3); got != "ab" || visibleWidth("ab漢字") != 6 {
+		t.Errorf("clip wide = %q", got)
+	}
 	if got := clip("short", 0); got != "short" {
 		t.Errorf("width 0 must not clip: %q", got)
-	}
-}
-
-func TestFrameFitsTerminal(t *testing.T) {
-	lines := Render(testSnapshot(), Options{Color: true, Width: 40})
-	f := frame(lines, 40, 6)
-	if got := strings.Count(f, "\r\n"); got != 5 {
-		t.Errorf("frame for 6 rows has %d line breaks, want 5 (5 body rows + footer)", got)
-	}
-	if !strings.HasPrefix(f, cursorHome) || !strings.Contains(f, "q quit") {
-		t.Errorf("frame = %q", f)
 	}
 }
 

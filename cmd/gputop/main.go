@@ -23,7 +23,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "0.1.0"
+var version = "0.2.0"
 
 const (
 	defaultAddr     = "127.0.0.1:9400"
@@ -47,7 +47,15 @@ Usage:
                                   sample continuously and serve the HTTP API
   gputop version
 
-Keys in the live display: q quit, p sort by GPU %, m sort by memory.
+  --sudo   re-run through sudo for complete data: every user's processes on
+           Linux, GPU power on macOS. Works with any command above; 'serve'
+           accepts it only on a loopback address. gputop never sees the
+           password: sudo asks for it.
+
+Keys in the live display (h or F1 shows them all):
+  arrows PgUp PgDn Home End  move      P M N  sort by GPU %, memory, PID
+  < > F6  sort column   I  invert      / F3  search    \ F4  filter
+  u  user   t F5  idle clients   Space  pause   q F10  quit
 `
 
 func main() {
@@ -57,7 +65,11 @@ func main() {
 	}
 }
 
+// invocation is the full argument list, kept for re-running under sudo.
+var invocation []string
+
 func run(args []string) error {
+	invocation = args
 	if len(args) > 0 {
 		switch args[0] {
 		case "version", "--version", "-version":
@@ -70,15 +82,26 @@ func run(args []string) error {
 			return cmdLoad(args[1:])
 		case "serve":
 			return cmdServe(args[1:])
+		case "debug":
+			return cmdDebug(args[1:])
 		}
 	}
 	return cmdTop(args)
 }
 
-func newFlags(name string) *flag.FlagSet {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+func newFlags(name string) (fs *flag.FlagSet, sudo *bool) {
+	fs = flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), usage) }
-	return fs
+	return fs, fs.Bool("sudo", false, "re-run through sudo for complete data")
+}
+
+// maybeElevate re-runs gputop under sudo when --sudo was given and the
+// process is not privileged yet. On success it does not return.
+func maybeElevate(sudo bool) error {
+	if !sudo || collect.Privileged() {
+		return nil
+	}
+	return elevate(stripSudo(invocation))
 }
 
 func newMonitor(interval time.Duration) (*monitor.Monitor, error) {
@@ -89,7 +112,9 @@ func newMonitor(interval time.Duration) (*monitor.Monitor, error) {
 	if err != nil {
 		host = "unknown"
 	}
-	return monitor.New(collect.New().Collect, interval, host, version), nil
+	m := monitor.New(collect.New().Collect, interval, host, version)
+	m.Privileged = collect.Privileged()
+	return m, nil
 }
 
 func signalContext() (context.Context, context.CancelFunc) {
@@ -104,11 +129,13 @@ func sampleOnce(m *monitor.Monitor) monitor.Snapshot {
 }
 
 func cmdTop(args []string) error {
-	fs := newFlags("gputop")
+	fs, sudo := newFlags("gputop")
 	interval := fs.Duration("interval", defaultInterval, "sampling interval")
 	once := fs.Bool("once", false, "print one plain-text snapshot and exit")
 	asJSON := fs.Bool("json", false, "print one JSON snapshot and exit")
-	frames := fs.Int("frames", 0, "live display: exit after drawing this many frames (for testing)")
+	// Testing aids, deliberately absent from the usage text.
+	frames := fs.Int("frames", 0, "live display: exit after drawing this many frames")
+	keys := fs.String("keys", "", "live display: comma-separated key script, one step per frame")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -117,6 +144,9 @@ func cmdTop(args []string) error {
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unknown command %q (try 'gputop help')", fs.Arg(0))
+	}
+	if err := maybeElevate(*sudo); err != nil {
+		return err
 	}
 	m, err := newMonitor(*interval)
 	if err != nil {
@@ -136,16 +166,19 @@ func cmdTop(args []string) error {
 	}
 	ctx, stop := signalContext()
 	defer stop()
-	return ui.Run(ctx, m, os.Stdin, os.Stdout, *frames)
+	return ui.Run(ctx, m, os.Stdin, os.Stdout, ui.RunOptions{Frames: *frames, Keys: *keys})
 }
 
 func cmdLoad(args []string) error {
-	fs := newFlags("gputop load")
+	fs, sudo := newFlags("gputop load")
 	addr := fs.String("addr", defaultAddr, "address of a running 'gputop serve'")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	if err := maybeElevate(*sudo); err != nil {
 		return err
 	}
 
@@ -171,6 +204,20 @@ func cmdLoad(args []string) error {
 	return nil
 }
 
+// cmdDebug prints the raw per-process data behind the numbers (Linux DRM
+// fdinfo), for bug reports. Undocumented in the usage text on purpose.
+func cmdDebug(args []string) error {
+	fs, sudo := newFlags("gputop debug")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := maybeElevate(*sudo); err != nil {
+		return err
+	}
+	collect.New().Debug(os.Stdout)
+	return nil
+}
+
 func askDaemon(addr string) (server.LoadReply, error) {
 	var reply server.LoadReply
 	client := http.Client{Timeout: daemonTimeout}
@@ -187,13 +234,19 @@ func askDaemon(addr string) (server.LoadReply, error) {
 }
 
 func cmdServe(args []string) error {
-	fs := newFlags("gputop serve")
+	fs, sudo := newFlags("gputop serve")
 	addr := fs.String("addr", defaultAddr, "listen address")
 	interval := fs.Duration("interval", defaultInterval, "sampling interval")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	if err := checkServeSudo(*sudo, *addr); err != nil {
+		return err
+	}
+	if err := maybeElevate(*sudo); err != nil {
 		return err
 	}
 	m, err := newMonitor(*interval)

@@ -1,5 +1,5 @@
-// Package ui renders snapshots as text: a plain form for pipes and ssh, and
-// an ANSI-coloured form drawn repeatedly by the live display.
+// Package ui renders snapshots as text: a plain form for pipes and ssh
+// (render.go) and the full-screen htop-style live display (model.go, tui.go).
 package ui
 
 import (
@@ -13,14 +13,11 @@ import (
 )
 
 const (
-	defaultBarWidth = 30
-	minBarWidth     = 10
-	maxBarWidth     = 50
-	barMargin       = 44 // columns a bar line needs besides the bar itself
-	warnPercent     = 60.0
-	hotPercent      = 85.0
-	idlePercent     = 0.05 // below this a process prints as 0.0
-	fullWindow      = 15 * time.Minute
+	plainBarWidth = 30
+	warnPercent   = 60.0 // meters turn yellow
+	hotPercent    = 85.0 // ... and red
+	idlePercent   = 0.05 // below this a process prints as 0.0
+	fullWindow    = 15 * time.Minute
 
 	ansiReset  = "\x1b[0m"
 	ansiBold   = "\x1b[1m"
@@ -28,57 +25,41 @@ const (
 	ansiGreen  = "\x1b[32m"
 	ansiYellow = "\x1b[33m"
 	ansiRed    = "\x1b[31m"
-	ansiCyan   = "\x1b[36m"
 )
 
 var sparkRunes = []rune("▁▂▃▄▅▆▇█")
 
-// Options control rendering.
+// Options control the plain-text snapshot.
 type Options struct {
-	Color     bool // ANSI colours and the sparkline (live display only)
-	Width     int  // terminal width; 0 means unlimited
 	SortByMem bool // process table order: memory instead of GPU %
 }
 
-// Render returns the display as lines without trailing newlines.
+// Render returns the plain-text snapshot printed by --once (and whenever
+// stdout is not a terminal) as lines without trailing newlines. Scripts read
+// this, so its shape is kept stable; the live display is drawn by model.
 func Render(s monitor.Snapshot, o Options) []string {
-	style := func(code, text string) string {
-		if !o.Color {
-			return text
-		}
-		return code + text + ansiReset
-	}
-	barWidth := defaultBarWidth
-	if o.Width > 0 {
-		barWidth = clampInt(o.Width-barMargin, minBarWidth, maxBarWidth)
-	}
-
 	lines := []string{
-		style(ansiBold, fmt.Sprintf("gputop %s - %s - sampling %s - gpu load average: %s",
-			s.Version, s.Host, FormatDuration(s.WindowSeconds), FormatLoad(s.Load))),
+		fmt.Sprintf("gputop %s - %s - sampling %s - gpu load average: %s",
+			s.Version, s.Host, FormatDuration(s.WindowSeconds), FormatLoad(s.Load)),
 	}
 	if w := time.Duration(s.WindowSeconds * float64(time.Second)); w < fullWindow {
-		lines = append(lines, style(ansiDim, fmt.Sprintf(
-			"(averages cover only the %s sampled so far; 'gputop serve' keeps 1/5/15 min history)", FormatDuration(s.WindowSeconds))))
+		lines = append(lines, fmt.Sprintf(
+			"(averages cover only the %s sampled so far; 'gputop serve' keeps 1/5/15 min history)", FormatDuration(s.WindowSeconds)))
 	}
 	lines = append(lines, "")
 
 	if len(s.GPUs) == 0 {
 		lines = append(lines, "no GPUs found", "")
 	}
-	for i, g := range s.GPUs {
+	for _, g := range s.GPUs {
 		lines = append(lines,
-			style(ansiCyan, fmt.Sprintf("GPU %d  %s  [%s]", g.Index, g.Name, g.Vendor))+
-				fmt.Sprintf("  load %s  (util via %s)", FormatLoad(g.Load), g.UtilizationSource),
+			fmt.Sprintf("GPU %d  %s  [%s]  load %s  (util via %s)", g.Index, g.Name, g.Vendor, FormatLoad(g.Load), g.UtilizationSource),
 			fmt.Sprintf("  util %s %5.1f%%  temp %s  power %s",
-				bar(g.UtilizationPercent, barWidth, o.Color), g.UtilizationPercent,
+				bar(g.UtilizationPercent, plainBarWidth), g.UtilizationPercent,
 				optFloat(g.TemperatureCelsius, "%.0f C"), optFloat(g.PowerWatts, "%.1f W")),
 		)
-		lines = append(lines, memLine("mem ", g.MemoryUsedBytes, g.MemoryTotalBytes, barWidth, o.Color)...)
-		lines = append(lines, memLine("shr ", g.SharedMemoryUsedBytes, g.SharedMemoryTotalBytes, barWidth, o.Color)...)
-		if o.Color && i < len(s.History) {
-			lines = append(lines, "  hist "+style(ansiGreen, sparkline(s.History[i], barWidth)))
-		}
+		lines = append(lines, memLine("mem ", g.MemoryUsedBytes, g.MemoryTotalBytes)...)
+		lines = append(lines, memLine("shr ", g.SharedMemoryUsedBytes, g.SharedMemoryTotalBytes)...)
 		lines = append(lines, "")
 	}
 
@@ -97,12 +78,12 @@ func Render(s monitor.Snapshot, o Options) []string {
 		}
 		return mi > mj
 	})
-	lines = append(lines, style(ansiBold, fmt.Sprintf("%8s  %3s  %6s  %10s  %s", "PID", "GPU", "GPU%", "MEM", "NAME")))
+	lines = append(lines, fmt.Sprintf("%8s  %3s  %6s  %10s  %s", "PID", "GPU", "GPU%", "MEM", "NAME"))
 	idle := 0
 	for _, p := range procs {
 		// A desktop has dozens of processes holding an idle GPU connection;
 		// they stay in the JSON but would bury the table.
-		if deref(p.GPUPercent) < idlePercent && deref(p.MemoryBytes) == 0 {
+		if isIdle(p) {
 			idle++
 			continue
 		}
@@ -113,46 +94,36 @@ func Render(s monitor.Snapshot, o Options) []string {
 	case len(procs) == 0:
 		lines = append(lines, "  (no GPU processes visible)")
 	case idle > 0:
-		lines = append(lines, style(ansiDim, fmt.Sprintf("  (%d idle GPU clients not shown)", idle)))
+		lines = append(lines, fmt.Sprintf("  (%d idle GPU clients not shown)", idle))
 	}
 	if s.Partial {
-		lines = append(lines, style(ansiYellow, "partial: some processes are not visible to this user"))
+		lines = append(lines, "partial: some processes are not visible to this user")
 	}
 	if len(s.Notes) > 0 {
 		lines = append(lines, "")
 		for _, n := range s.Notes {
-			lines = append(lines, style(ansiDim, "note: "+n))
+			lines = append(lines, "note: "+n)
 		}
 	}
 	return lines
 }
 
-func memLine(label string, used, total *uint64, width int, color bool) []string {
+func memLine(label string, used, total *uint64) []string {
 	switch {
 	case used == nil && total == nil:
 		return nil
 	case used != nil && total != nil && *total > 0:
 		pct := float64(*used) / float64(*total) * 100
-		return []string{fmt.Sprintf("  %s %s %5.1f%%  %s / %s", label, bar(pct, width, color), pct, FormatBytes(*used), FormatBytes(*total))}
+		return []string{fmt.Sprintf("  %s %s %5.1f%%  %s / %s", label, bar(pct, plainBarWidth), pct, FormatBytes(*used), FormatBytes(*total))}
 	}
 	return []string{fmt.Sprintf("  %s %s / %s", label, optBytes(used), optBytes(total))}
 }
 
 // bar draws [||||    ] for a percentage.
-func bar(percent float64, width int, color bool) string {
+func bar(percent float64, width int) string {
 	percent = min(max(percent, 0), 100)
 	filled := int(percent/100*float64(width) + 0.5)
-	body := strings.Repeat("|", filled)
-	if color {
-		code := ansiGreen
-		if percent >= hotPercent {
-			code = ansiRed
-		} else if percent >= warnPercent {
-			code = ansiYellow
-		}
-		body = code + body + ansiReset
-	}
-	return "[" + body + strings.Repeat(" ", width-filled) + "]"
+	return "[" + strings.Repeat("|", filled) + strings.Repeat(" ", width-filled) + "]"
 }
 
 // sparkline draws the most recent width samples (percentages).
@@ -213,39 +184,10 @@ func optBytes(v *uint64) string {
 	return FormatBytes(*v)
 }
 
-func deref[T float64 | uint64](p *T) T {
+func deref[T float64 | uint64 | string](p *T) T {
 	if p == nil {
 		var zero T
 		return zero
 	}
 	return *p
-}
-
-func clampInt(v, lo, hi int) int { return min(max(v, lo), hi) }
-
-// clip cuts a line to width visible columns, passing ANSI colour sequences
-// through uncounted so a cut never leaves the terminal in a colour.
-func clip(line string, width int) string {
-	if width <= 0 {
-		return line
-	}
-	var b strings.Builder
-	visible, inEscape, styled := 0, false, false
-	for _, r := range line {
-		switch {
-		case inEscape:
-			b.WriteRune(r)
-			inEscape = r != 'm'
-		case r == '\x1b':
-			b.WriteRune(r)
-			inEscape, styled = true, true
-		case visible < width:
-			b.WriteRune(r)
-			visible++
-		}
-	}
-	if styled {
-		b.WriteString(ansiReset)
-	}
-	return b.String()
 }
