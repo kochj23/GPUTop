@@ -13,7 +13,7 @@ filled.
 
 Written by Jordan Koch.
 
-**See it in action:** [three-minute narrated tour on YouTube](https://youtu.be/lc9gEUPa9Jw) (macOS and Linux, real output). Background: [What is a GPU's load average?](https://nova.digitalnoise.net/tech/2026-12-31-what-is-a-gpu-s-load-average-building-gputop/)
+**See it in action:** [three-minute narrated tour of 0.2 on YouTube](https://youtu.be/pzy9fQUkjJU) (macOS and Linux, with and without root, real output). Background: [What is a GPU's load average?](https://nova.digitalnoise.net/tech/2026-12-31-what-is-a-gpu-s-load-average-building-gputop/)
 
 ## Why: a GPU load average
 
