@@ -164,12 +164,12 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 	if err := json.Unmarshal(b, &top); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"host", "platform", "version", "timestamp", "interval_seconds", "window_seconds", "load", "gpus", "processes", "partial", "notes"} {
+	for _, key := range []string{"host", "platform", "version", "timestamp", "interval_seconds", "window_seconds", "load", "gpus", "processes", "partial", "privileged", "notes"} {
 		if _, ok := top[key]; !ok {
 			t.Errorf("snapshot JSON lacks %q", key)
 		}
 	}
-	if _, ok := top["History"]; ok || len(top) != 11 {
+	if _, ok := top["History"]; ok || len(top) != 12 {
 		t.Errorf("unexpected top-level keys: %s", b)
 	}
 	var gpus []map[string]json.RawMessage

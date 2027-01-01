@@ -1,0 +1,18 @@
+Machine model: Mac16,8
+OS version: 25A000
+Boot arguments: 
+Boot time: Thu Jan  1 00:00:00 2026
+
+
+
+*** Sampled system activity (Thu Jan  1 00:00:01 2026 -0000) (1002.31ms elapsed) ***
+
+
+**** GPU usage ****
+
+GPU HW active frequency: 338 MHz
+GPU HW active residency:   5.24% (338 MHz: 4.9% 618 MHz: .31% 796 MHz:   0% 1184 MHz:   0%)
+GPU SW requested state: (P1 : 94% P2 : 6.0% P3 :   0% P4 :   0%)
+GPU SW state: (SW_P1 : 5.2% SW_P2 :   0% SW_P3 :   0% SW_P4 :   0%)
+GPU idle residency:  94.76%
+GPU Power: 1234 mW

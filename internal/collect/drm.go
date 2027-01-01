@@ -3,6 +3,7 @@ package collect
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,6 +23,8 @@ type DRM struct {
 	// SkipVendor omits cards of one PCI vendor (NVIDIA when nvidia-smi
 	// already reported them). Zero skips nothing.
 	SkipVendor uint32
+	// LookupUser turns a numeric uid into a name; nil leaves the number.
+	LookupUser func(uid string) string
 
 	prevT      time.Time
 	prevEngine map[string]uint64    // pdev|client|engine -> busy ns
@@ -39,6 +42,7 @@ type drmClient struct {
 	Cycles  map[string][2]uint64 // engine -> cumulative busy/total cycles
 	MemTot  uint64               // sum of drm-total-* (bytes)
 	MemMem  uint64               // sum of drm-memory-* (bytes), older drivers
+	raw     string               // the fdinfo text, for Dump
 }
 
 func (c drmClient) memory() uint64 {
@@ -53,6 +57,7 @@ func (c drmClient) memory() uint64 {
 func parseFdinfo(text string) (c drmClient, ok bool) {
 	c.Engines = map[string]uint64{}
 	c.Cycles = map[string][2]uint64{}
+	c.raw = text
 	for _, line := range strings.Split(text, "\n") {
 		key, val, found := strings.Cut(line, ":")
 		if !found || !strings.HasPrefix(key, "drm-") {
@@ -82,6 +87,10 @@ func parseFdinfo(text string) (c drmClient, ok bool) {
 		case strings.HasPrefix(key, "drm-cycles-"):
 			e := strings.TrimPrefix(key, "drm-cycles-")
 			c.Cycles[e] = [2]uint64{num, c.Cycles[e][1]}
+		case key == "drm-total-cpu" || key == "drm-memory-cpu":
+			// amdgpu's "cpu" region is buffers currently in plain system
+			// memory, not mapped for the GPU; counting it made one process
+			// appear to hold more than the whole GPU had in use.
 		case strings.HasPrefix(key, "drm-total-"):
 			c.MemTot += num * fdinfoUnit(f)
 		case strings.HasPrefix(key, "drm-memory-"):
@@ -148,6 +157,22 @@ func (d *DRM) scanClients() (clients []drmClient, unreadable, total int) {
 		}
 	}
 	return clients, unreadable, total
+}
+
+// Dump writes the raw drm-* fdinfo lines of every visible DRM client, for
+// bug reports: it shows exactly what the driver exposes on this kernel.
+func (d *DRM) Dump(w io.Writer) {
+	clients, unreadable, total := d.scanClients()
+	fmt.Fprintf(w, "%d DRM clients visible; %d of %d processes not readable\n", len(clients), unreadable, total)
+	for _, c := range clients {
+		comm, _ := readTrim(filepath.Join(d.ProcRoot, strconv.Itoa(c.PID), "comm"))
+		fmt.Fprintf(w, "\npid %d (%s)\n", c.PID, comm)
+		for _, line := range strings.Split(c.raw, "\n") {
+			if strings.HasPrefix(line, "drm-") || strings.HasPrefix(line, "amd-") {
+				fmt.Fprintln(w, "  "+line)
+			}
+		}
+	}
 }
 
 func readTrim(path string) (string, bool) {
@@ -247,6 +272,7 @@ func (d *DRM) Collect(now time.Time) Reading {
 	}
 
 	curRC6 := map[string]uint64{}
+	noEngineTime := false
 	for _, card := range d.cardDirs() {
 		dev := filepath.Join(card, "device")
 		vendor64, _ := readUint(filepath.Join(dev, "vendor"))
@@ -281,7 +307,12 @@ func (d *DRM) Collect(now time.Time) Reading {
 		// Whole-GPU utilisation from the processes we can see: per engine,
 		// the sum over clients (capped at 100 %), then the busiest engine.
 		engineSum := map[string]float64{}
-		type agg struct{ busy, mem float64 }
+		type agg struct {
+			busy, mem float64
+			ns        uint64
+			hasTime   bool // some client reports cumulative engine time
+			hasBusy   bool // some client reports engine time or cycles at all
+		}
 		perPID := map[int]*agg{}
 		var order []int
 		for i, c := range clients {
@@ -295,6 +326,11 @@ func (d *DRM) Collect(now time.Time) Reading {
 				order = append(order, c.PID)
 			}
 			p.mem += float64(c.memory())
+			p.hasBusy = p.hasBusy || len(c.Engines) > 0 || len(c.Cycles) > 0
+			for _, ns := range c.Engines {
+				p.ns += ns
+				p.hasTime = true
+			}
 			for eng, b := range busy[i] {
 				engineSum[eng] += b
 				p.busy += b
@@ -330,7 +366,7 @@ func (d *DRM) Collect(now time.Time) Reading {
 			// missing from the fdinfo sum; RC6 residency covers the whole GPU.
 			g.UtilizationPercent = rc6Util * 100
 			g.UtilizationSource = SourceRC6
-			r.Notes = append(r.Notes, fmt.Sprintf("GPU %d utilisation is the time not spent in RC6 idle (an upper bound on busy time): fdinfo of other users' processes is not readable", idx))
+			r.Notes = append(r.Notes, fmt.Sprintf("GPU %d utilisation is the time not spent in RC6 idle (an upper bound on busy time) because other users' processes are not readable; as root it is measured from engine time", idx))
 		case haveDelta && slot != "":
 			g.UtilizationPercent = fdinfoUtil * 100
 			g.UtilizationSource = SourceFdinfo
@@ -352,16 +388,53 @@ func (d *DRM) Collect(now time.Time) Reading {
 			p := perPID[pid]
 			name, _ := readTrim(filepath.Join(d.ProcRoot, strconv.Itoa(pid), "comm"))
 			proc := Process{PID: pid, Name: name, GPUIndex: idx, MemoryBytes: ptr(uint64(p.mem))}
-			if haveDelta {
+			// A client without any engine keys is "unknown", not "idle":
+			// amdgpu on recent kernels lists a process's memory but no
+			// engine time at all for some workloads.
+			if haveDelta && p.hasBusy {
 				proc.GPUPercent = ptr(clamp(p.busy*100, 0, 100))
+			} else if haveDelta {
+				noEngineTime = true
+			}
+			if p.hasTime {
+				proc.GPUTimeSeconds = ptr(float64(p.ns) / 1e9)
 			}
 			r.Processes = append(r.Processes, proc)
 		}
 	}
 	d.prevT, d.prevEngine, d.prevCycles, d.prevRC6 = now, curEngine, curCycles, curRC6
 
-	if r.Partial {
-		r.Notes = append(r.Notes, fmt.Sprintf("process list is partial: %d of %d processes are not readable by the current user (root sees all)", unreadable, total))
+	if noEngineTime {
+		r.Notes = append(r.Notes, "the driver reports no engine time for some processes, so their GPU % is unknown (shown as n/a), not zero")
 	}
+	if r.Partial {
+		r.Notes = append(r.Notes, fmt.Sprintf("process list is partial: %d of %d processes are not readable by the current user; %s", unreadable, total, SudoHint))
+	}
+	describe(r.Processes, d.ProcInfo)
 	return r
+}
+
+// ProcInfo reads a process's owner and command line from ProcRoot. Both are
+// world-readable for every process, so this needs no privileges.
+func (d *DRM) ProcInfo(pid int) (procInfo, bool) {
+	dir := filepath.Join(d.ProcRoot, strconv.Itoa(pid))
+	var pi procInfo
+	if status, ok := readTrim(filepath.Join(dir, "status")); ok {
+		for _, line := range strings.Split(status, "\n") {
+			// "Uid:\treal\teffective\tsaved\tfs": the effective uid owns the work.
+			if rest, found := strings.CutPrefix(line, "Uid:"); found {
+				if f := strings.Fields(rest); len(f) >= 2 {
+					pi.User = f[1]
+					if d.LookupUser != nil {
+						pi.User = d.LookupUser(f[1])
+					}
+				}
+				break
+			}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
+		pi.Command = cleanCommand(strings.ReplaceAll(strings.TrimRight(string(raw), "\x00"), "\x00", " "))
+	}
+	return pi, pi.User != "" || pi.Command != ""
 }

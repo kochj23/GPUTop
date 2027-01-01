@@ -1,0 +1,5 @@
+    1 root             /sbin/launchd
+  175 _windowserver    /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon
+  489 alice            /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+ 9000 alice            /Applications/Example App.app/Contents/MacOS/Example App --type=gpu  --flag
+not a ps line

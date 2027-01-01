@@ -77,11 +77,11 @@ func TestParseIORegClientsSumQueues(t *testing.T) {
 func TestIORegReadingPerProcessDelta(t *testing.T) {
 	var s ioregState
 	const ram = 64 << 30
-	first := s.reading(fixture(t, "ioreg_t0.txt"), t0, ram)
+	first := s.reading(fixture(t, "ioreg_t0.txt"), t0, macExtra{TotalMem: ram})
 	if p := findProc(t, first.Processes, 175, 0); p.GPUPercent != nil {
 		t.Errorf("first sample has GPU%% %v, want nil (no delta yet)", *p.GPUPercent)
 	}
-	r := s.reading(fixture(t, "ioreg_t1.txt"), t0.Add(time.Second), ram)
+	r := s.reading(fixture(t, "ioreg_t1.txt"), t0.Add(time.Second), macExtra{TotalMem: ram, Processes: parsePS(fixture(t, "ps.txt"))})
 
 	if len(r.GPUs) != 1 {
 		t.Fatalf("got %d GPUs", len(r.GPUs))
@@ -108,13 +108,74 @@ func TestIORegReadingPerProcessDelta(t *testing.T) {
 	}
 }
 
+func TestIORegUserCommandAndGPUTime(t *testing.T) {
+	var s ioregState
+	s.reading(fixture(t, "ioreg_t0.txt"), t0, macExtra{})
+	r := s.reading(fixture(t, "ioreg_t1.txt"), t0.Add(time.Second), macExtra{Processes: parsePS(fixture(t, "ps.txt"))})
+	p := findProc(t, r.Processes, 175, 0)
+	if p.User == nil || *p.User != "_windowserver" || !strings.HasSuffix(p.Command, "/WindowServer -daemon") {
+		t.Errorf("WindowServer user/command = %v %q", p.User, p.Command)
+	}
+	// Both of WindowServer's clients, summed: 27231484900624 ns.
+	if p.GPUTimeSeconds == nil || !near(*p.GPUTimeSeconds, 27231.484900624) {
+		t.Errorf("GPU time = %v", p.GPUTimeSeconds)
+	}
+	// A pid ps did not list keeps the short name as its command.
+	if p := findProc(t, r.Processes, 9001, 0); p.User != nil || p.Command != "ExampleApp2" {
+		t.Errorf("unlisted pid = %v %q", p.User, p.Command)
+	}
+}
+
+func TestParsePS(t *testing.T) {
+	info := parsePS(fixture(t, "ps.txt"))
+	if got := info[9000]; got.User != "alice" || got.Command != "/Applications/Example App.app/Contents/MacOS/Example App --type=gpu   --flag" {
+		t.Errorf("pid 9000 = %+v", got)
+	}
+	if _, ok := info[0]; ok || len(info) != 4 {
+		t.Errorf("parsed %d entries: %+v", len(info), info)
+	}
+}
+
+func TestParsePowermetricsGPUPower(t *testing.T) {
+	w, ok := parsePowermetricsGPUPower(fixture(t, "powermetrics_gpu.txt"))
+	if !ok || !near(w, 1.234) {
+		t.Errorf("power = %v ok=%v, want 1.234 W", w, ok)
+	}
+	if _, ok := parsePowermetricsGPUPower("powermetrics must be invoked as the superuser\n"); ok {
+		t.Error("error text parsed as a power reading")
+	}
+}
+
+func TestIORegPowerAndNotesByPrivilege(t *testing.T) {
+	notes := func(x macExtra) (Reading, string) {
+		var s ioregState
+		r := s.reading(fixture(t, "ioreg_t0.txt"), t0, x)
+		return r, strings.Join(r.Notes, "\n")
+	}
+	if r, n := notes(macExtra{}); r.GPUs[0].PowerWatts != nil || !strings.Contains(n, "gputop --sudo") {
+		t.Errorf("unprivileged: power %v, notes %q", r.GPUs[0].PowerWatts, n)
+	}
+	if r, n := notes(macExtra{Privileged: true, PowerWatts: ptr(1.5)}); *r.GPUs[0].PowerWatts != 1.5 || strings.Contains(n, "--sudo") || !strings.Contains(n, "powermetrics' estimate") {
+		t.Errorf("root: power %v, notes %q", r.GPUs[0].PowerWatts, n)
+	}
+	if r, n := notes(macExtra{Privileged: true}); r.GPUs[0].PowerWatts != nil || !strings.Contains(n, "no GPU power reading") {
+		t.Errorf("root without a reading: power %v, notes %q", r.GPUs[0].PowerWatts, n)
+	}
+}
+
+func TestCleanCommand(t *testing.T) {
+	if got := cleanCommand("evil\x1b[2Jname\ttab\x00 "); got != "evil [2Jname tab" {
+		t.Errorf("cleanCommand = %q", got)
+	}
+}
+
 func TestIORegNewClientIsNotCountedFromZero(t *testing.T) {
 	var s ioregState
 	// Baseline without any clients, then the full capture: every client is
 	// new, so none of its lifetime GPU time belongs to this interval.
 	head, _, _ := strings.Cut(fixture(t, "ioreg_t0.txt"), "\n  +-o ")
-	s.reading(head, t0, 0)
-	r := s.reading(fixture(t, "ioreg_t1.txt"), t0.Add(time.Second), 0)
+	s.reading(head, t0, macExtra{})
+	r := s.reading(fixture(t, "ioreg_t1.txt"), t0.Add(time.Second), macExtra{})
 	if p := findProc(t, r.Processes, 175, 0); p.GPUPercent == nil || *p.GPUPercent != 0 {
 		t.Errorf("new client GPU%% = %v, want 0", p.GPUPercent)
 	}
@@ -122,7 +183,7 @@ func TestIORegNewClientIsNotCountedFromZero(t *testing.T) {
 
 func TestIORegEmpty(t *testing.T) {
 	var s ioregState
-	r := s.reading("", t0, 0)
+	r := s.reading("", t0, macExtra{})
 	if len(r.GPUs) != 0 || len(r.Notes) == 0 {
 		t.Errorf("empty input: %+v", r)
 	}
@@ -237,8 +298,18 @@ func TestDRMAmdSysfs(t *testing.T) {
 
 func TestDRMAmdProcesses(t *testing.T) {
 	r := drmPair(t, "linux-amd", &DRM{})
-	if len(r.Processes) != 2 {
-		t.Fatalf("got %d processes, want 2: %+v", len(r.Processes), r.Processes)
+	if len(r.Processes) != 3 {
+		t.Fatalf("got %d processes, want 3: %+v", len(r.Processes), r.Processes)
+	}
+	// pid 2400 mirrors what a real amdgpu machine showed: memory, but not a
+	// single drm-engine-* line. Its GPU % is unknown, not zero; the "cpu"
+	// memory region (3 GiB here) is not GPU memory.
+	idle := findProc(t, r.Processes, 2400, 0)
+	if idle.GPUPercent != nil || idle.GPUTimeSeconds != nil || *idle.MemoryBytes != (5344404+9844)<<10 {
+		t.Errorf("pid 2400 = %v %v %d", idle.GPUPercent, idle.GPUTimeSeconds, *idle.MemoryBytes)
+	}
+	if !strings.Contains(strings.Join(r.Notes, "\n"), "no engine time for some processes") {
+		t.Errorf("notes = %q", r.Notes)
 	}
 	// Client 41 is visible through two fds of pid 2100: counted once.
 	// gfx +0.1 s and compute +0.5 s over 1 s = 60 %.
@@ -249,6 +320,29 @@ func TestDRMAmdProcesses(t *testing.T) {
 	p = findProc(t, r.Processes, 2200, 0)
 	if p.Name != "Xorg" || !near(*p.GPUPercent, 25) || *p.MemoryBytes != (2048+16384)<<10 {
 		t.Errorf("pid 2200 = %q %v %d", p.Name, *p.GPUPercent, *p.MemoryBytes)
+	}
+}
+
+func TestDRMUserCommandAndGPUTime(t *testing.T) {
+	names := map[string]string{"1001": "alice", "0": "root"}
+	d := &DRM{LookupUser: func(uid string) string { return names[uid] }}
+	r := drmPair(t, "linux-amd", d)
+	p := findProc(t, r.Processes, 2100, 0)
+	if p.User == nil || *p.User != "alice" || p.Command != "/usr/local/bin/llama-server --model model.gguf -ngl 99" {
+		t.Errorf("pid 2100 user/command = %v %q", p.User, p.Command)
+	}
+	// gfx 1.1 s + compute 9.5 s at the second sample.
+	if p.GPUTimeSeconds == nil || !near(*p.GPUTimeSeconds, 10.6) {
+		t.Errorf("pid 2100 GPU time = %v", p.GPUTimeSeconds)
+	}
+	// No status/cmdline in the fixture for 2200: short name, unknown user.
+	if p := findProc(t, r.Processes, 2200, 0); p.User != nil || p.Command != "Xorg" {
+		t.Errorf("pid 2200 = %v %q", p.User, p.Command)
+	}
+	// Without a lookup function the numeric uid is reported.
+	r = drmPair(t, "linux-amd", &DRM{})
+	if p := findProc(t, r.Processes, 2100, 0); p.User == nil || *p.User != "1001" {
+		t.Errorf("uid fallback = %v", p.User)
 	}
 }
 
@@ -323,7 +417,7 @@ func TestDRMIntelPartialUsesRC6(t *testing.T) {
 	if !near(g.UtilizationPercent, 50) || g.UtilizationSource != SourceRC6 {
 		t.Errorf("util = %v (%s), want 50 from rc6", g.UtilizationPercent, g.UtilizationSource)
 	}
-	if !strings.Contains(strings.Join(r.Notes, "\n"), "process list is partial: 1 of 3") {
+	if n := strings.Join(r.Notes, "\n"); !strings.Contains(n, "process list is partial: 1 of 3") || !strings.Contains(n, "gputop --sudo") {
 		t.Errorf("notes = %q", r.Notes)
 	}
 }

@@ -1,6 +1,8 @@
 package collect
 
 import (
+	"fmt"
+	"io"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -139,6 +141,11 @@ func registryAdapters() []winAdapter {
 	return adapters
 }
 
+// Privileged reports whether the process token is elevated.
+func Privileged() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
 // processNames maps pid to executable name; no admin rights needed.
 func processNames() map[int]string {
 	names := map[int]string{}
@@ -155,10 +162,23 @@ func processNames() map[int]string {
 	return names
 }
 
+// Debug has no raw data to show on this platform.
+func (c *Collector) Debug(w io.Writer) {
+	fmt.Fprintln(w, "gputop debug dumps DRM fdinfo and is only meaningful on Linux")
+}
+
 // Collect takes one sample. It never fails: what could not be read is
 // described in Reading.Notes. NVIDIA cards come from nvidia-smi when it is
 // installed; everything else from the GPU performance counters.
 func (c *Collector) Collect() Reading {
+	r := c.collect()
+	// Owner and command line of other users' processes need elevation on
+	// Windows; the executable name stands in for the command.
+	describe(r.Processes, func(int) (procInfo, bool) { return procInfo{}, false })
+	return r
+}
+
+func (c *Collector) collect() Reading {
 	r, ok := nvidiaReading()
 	if c.err != "" {
 		r.Notes = append(r.Notes, c.err)

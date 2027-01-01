@@ -1,0 +1,6 @@
+Name:	llama-server
+Umask:	0022
+State:	S (sleeping)
+Pid:	2100
+Uid:	1000	1001	1001	1001
+Gid:	1001	1001	1001	1001

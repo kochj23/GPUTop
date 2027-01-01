@@ -6,7 +6,7 @@ drm-driver:	amdgpu
 drm-client-id:	41
 drm-pdev:	0000:64:00.0
 pasid:	32770
-drm-total-cpu:	0 KiB
+drm-total-cpu:	1048576 KiB
 drm-shared-cpu:	0 KiB
 drm-total-gtt:	5242880 KiB
 drm-shared-gtt:	0 KiB

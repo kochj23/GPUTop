@@ -5,7 +5,10 @@
 // only the "where do I read from" glue (collect_<os>.go) is platform-specific.
 package collect
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // GPU is one graphics adapter at one instant. Pointer fields are null in
 // JSON when the platform cannot supply the value.
@@ -30,6 +33,52 @@ type Process struct {
 	GPUIndex    int      `json:"gpu_index"`
 	GPUPercent  *float64 `json:"gpu_percent"`
 	MemoryBytes *uint64  `json:"memory_bytes"`
+	// User is the owning user name (or numeric id), null when the platform
+	// does not give it without extra privileges.
+	User *string `json:"user"`
+	// Command is the full command line where available, otherwise Name.
+	Command string `json:"command"`
+	// GPUTimeSeconds is the GPU time the process's current clients have
+	// accumulated since they opened the device, null when unknown.
+	GPUTimeSeconds *float64 `json:"gpu_time_seconds"`
+}
+
+// procInfo is what the OS says about a process besides its GPU use.
+type procInfo struct {
+	User    string
+	Command string
+}
+
+// SudoHint is appended to notes about data that root would complete.
+const SudoHint = "run `gputop --sudo` to see every process"
+
+// describe fills User and Command from info, falling back to the short name.
+func describe(procs []Process, info func(pid int) (procInfo, bool)) {
+	for i := range procs {
+		p := &procs[i]
+		if pi, ok := info(p.PID); ok {
+			if pi.User != "" {
+				p.User = ptr(pi.User)
+			}
+			if pi.Command != "" {
+				p.Command = pi.Command
+			}
+		}
+		if p.Command == "" {
+			p.Command = p.Name
+		}
+	}
+}
+
+// cleanCommand makes a command line safe to print: control characters (a
+// process chooses its own argv, escape sequences included) become spaces.
+func cleanCommand(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return ' '
+		}
+		return r
+	}, s))
 }
 
 // Reading is everything one sample produced.

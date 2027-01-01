@@ -118,7 +118,43 @@ type ioregState struct {
 	prevNs map[string]uint64 // client registry id -> accumulated GPU ns
 }
 
-func (s *ioregState) reading(out string, now time.Time, totalMem uint64) Reading {
+// macExtra is what the macOS glue gathers besides the ioreg output.
+type macExtra struct {
+	TotalMem   uint64
+	Processes  map[int]procInfo // from ps; nil when ps failed
+	Privileged bool
+	PowerWatts *float64 // from powermetrics, root only
+}
+
+var psLineRe = regexp.MustCompile(`^\s*(\d+)\s+(\S+)\s+(.*)$`)
+
+// parsePS parses `ps -axo pid=,user=,command=`.
+func parsePS(out string) map[int]procInfo {
+	info := map[int]procInfo{}
+	for _, line := range strings.Split(out, "\n") {
+		if m := psLineRe.FindStringSubmatch(line); m != nil {
+			pid, _ := strconv.Atoi(m[1])
+			info[pid] = procInfo{User: m[2], Command: cleanCommand(m[3])}
+		}
+	}
+	return info
+}
+
+var powermetricsGPURe = regexp.MustCompile(`(?m)^\s*GPU Power:\s*([0-9.]+)\s*mW`)
+
+// parsePowermetricsGPUPower extracts "GPU Power: N mW" from the text output
+// of `powermetrics --samplers gpu_power` and returns watts.
+func parsePowermetricsGPUPower(out string) (watts float64, ok bool) {
+	m := powermetricsGPURe.FindStringSubmatch(out)
+	if m == nil {
+		return 0, false
+	}
+	mw, err := strconv.ParseFloat(m[1], 64)
+	return mw / 1000, err == nil
+}
+
+func (s *ioregState) reading(out string, now time.Time, x macExtra) Reading {
+	totalMem := x.TotalMem
 	accels := parseIOReg(out)
 	var r Reading
 	dt := now.Sub(s.prevT).Seconds()
@@ -146,12 +182,16 @@ func (s *ioregState) reading(out string, now time.Time, totalMem uint64) Reading
 		if totalMem > 0 {
 			g.MemoryTotalBytes = ptr(totalMem)
 		}
+		if idx == 0 {
+			g.PowerWatts = x.PowerWatts
+		}
 		r.GPUs = append(r.GPUs, g)
 
 		// One process usually holds several clients: add them up per pid.
 		type agg struct {
-			name string
-			ns   float64
+			name  string
+			ns    float64 // GPU time gained this interval
+			total uint64  // GPU time accumulated by the pid's clients
 		}
 		perPID := map[int]*agg{}
 		var order []int
@@ -163,6 +203,7 @@ func (s *ioregState) reading(out string, now time.Time, totalMem uint64) Reading
 				perPID[c.PID] = p
 				order = append(order, c.PID)
 			}
+			p.total += c.GPUTimeNs
 			// A client first seen this sample has no baseline, so its
 			// lifetime total must not be counted as this interval's work.
 			if prev, ok := s.prevNs[c.ID]; ok && c.GPUTimeNs >= prev {
@@ -171,7 +212,7 @@ func (s *ioregState) reading(out string, now time.Time, totalMem uint64) Reading
 		}
 		for _, pid := range order {
 			p := perPID[pid]
-			proc := Process{PID: pid, Name: p.name, GPUIndex: idx}
+			proc := Process{PID: pid, Name: p.name, GPUIndex: idx, GPUTimeSeconds: ptr(float64(p.total) / 1e9)}
 			if haveDelta {
 				proc.GPUPercent = ptr(clamp(p.ns/(dt*1e9)*100, 0, 100))
 			}
@@ -184,9 +225,20 @@ func (s *ioregState) reading(out string, now time.Time, totalMem uint64) Reading
 		r.Notes = append(r.Notes, "no IOAccelerator found in the I/O registry")
 	} else {
 		r.Notes = append(r.Notes,
-			"per-process GPU % is an estimate from accumulated GPU time in the I/O registry; per-process GPU memory is not available on macOS",
-			"temperature and power need root (powermetrics) on macOS and are not reported",
-			"memory total is system RAM: Apple silicon GPUs share unified memory")
+			"per-process GPU % is an estimate from accumulated GPU time in the I/O registry; per-process GPU memory is not available on macOS")
+		switch {
+		case !x.Privileged:
+			r.Notes = append(r.Notes, "GPU power needs root on macOS (run `gputop --sudo`); GPU temperature is not available")
+		case x.PowerWatts == nil:
+			r.Notes = append(r.Notes, "no GPU power reading from powermetrics yet; GPU temperature is not available")
+		default:
+			r.Notes = append(r.Notes, "GPU power is powermetrics' estimate; GPU temperature is not available")
+		}
+		r.Notes = append(r.Notes, "memory total is system RAM: Apple silicon GPUs share unified memory")
 	}
+	describe(r.Processes, func(pid int) (procInfo, bool) {
+		pi, ok := x.Processes[pid]
+		return pi, ok
+	})
 	return r
 }

@@ -30,6 +30,7 @@ type Snapshot struct {
 	GPUs            []GPU             `json:"gpus"`
 	Processes       []collect.Process `json:"processes"`
 	Partial         bool              `json:"partial"`
+	Privileged      bool              `json:"privileged"`
 	Notes           []string          `json:"notes"`
 
 	// History is recent utilisation (percent) per GPU, oldest first. It
@@ -40,10 +41,13 @@ type Snapshot struct {
 // Monitor owns the load averages. Call Prime once, then Step once per
 // interval; Snapshot may be called from any goroutine.
 type Monitor struct {
-	collect  func() collect.Reading
-	host     string
-	version  string
-	interval time.Duration
+	collect func() collect.Reading
+	// Privileged records whether the collector runs as root/elevated; set
+	// it before the first Step.
+	Privileged bool
+	host       string
+	version    string
+	interval   time.Duration
 
 	mu      sync.RWMutex
 	last    time.Time
@@ -113,6 +117,7 @@ func (m *Monitor) build(r collect.Reading, now time.Time) Snapshot {
 		IntervalSeconds: m.interval.Seconds(),
 		WindowSeconds:   m.window.Seconds(),
 		Partial:         r.Partial,
+		Privileged:      m.Privileged,
 		// Non-nil slices so JSON has [] rather than null.
 		GPUs:      make([]GPU, 0, len(r.GPUs)),
 		Processes: make([]collect.Process, 0, len(r.Processes)),
@@ -122,6 +127,10 @@ func (m *Monitor) build(r collect.Reading, now time.Time) Snapshot {
 		if p.GPUPercent != nil {
 			pct := roundTo(*p.GPUPercent, percentDecimals)
 			p.GPUPercent = &pct
+		}
+		if p.GPUTimeSeconds != nil {
+			t := roundTo(*p.GPUTimeSeconds, percentDecimals)
+			p.GPUTimeSeconds = &t
 		}
 		s.Processes = append(s.Processes, p)
 	}
