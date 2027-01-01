@@ -587,3 +587,20 @@ func TestVendorName(t *testing.T) {
 		}
 	}
 }
+
+// The shape a tester reported from a unified-memory NVIDIA part (DGX Spark,
+// GB10): memory.used and memory.total are [N/A]. Values here are made up.
+func TestNvidiaUnifiedMemoryIsExplained(t *testing.T) {
+	gpus, _ := parseNvidiaGPUs("0, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, NVIDIA GB10, 96, [N/A], [N/A], 58, 41.20\n")
+	if len(gpus) != 1 || gpus[0].UtilizationPercent != 96 || gpus[0].MemoryUsedBytes != nil || gpus[0].MemoryTotalBytes != nil {
+		t.Fatalf("parsed %+v", gpus)
+	}
+	notes := nvidiaMemoryNotes(gpus)
+	if len(notes) != 1 || !strings.Contains(notes[0], "NVIDIA GB10") || !strings.Contains(notes[0], "unified memory") {
+		t.Errorf("notes = %q", notes)
+	}
+	with, _ := parseNvidiaGPUs(fixture(t, "nvidia_gpus.csv"))
+	if n := nvidiaMemoryNotes(with); len(n) != 0 {
+		t.Errorf("GPUs that report memory got notes: %q", n)
+	}
+}

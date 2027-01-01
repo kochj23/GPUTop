@@ -118,10 +118,25 @@ func nvidiaReading() (r Reading, ok bool) {
 	if apps, err := exec.CommandContext(ctx, path, "--query-compute-apps="+nvidiaAppQuery, nvidiaFormat).Output(); err == nil {
 		r.Processes = parseNvidiaApps(string(apps), byUUID)
 	}
+	r.Notes = append(r.Notes, nvidiaMemoryNotes(gpus)...)
 	if len(gpus) > 0 {
 		r.Notes = append(r.Notes, "nvidia-smi reports per-process memory for compute apps only, and no per-process GPU %")
 	}
 	return r, len(gpus) > 0
+}
+
+// nvidiaMemoryNotes explains a GPU with no memory figures. Unified-memory
+// parts (DGX Spark, Jetson, Grace Hopper) answer [N/A] for memory.used and
+// memory.total; without a note the missing memory line reads like a bug.
+// GPUs are named, not numbered: merge may renumber them.
+func nvidiaMemoryNotes(gpus []GPU) []string {
+	var notes []string
+	for _, g := range gpus {
+		if g.MemoryUsedBytes == nil && g.MemoryTotalBytes == nil {
+			notes = append(notes, g.Name+": GPU memory is not reported by the driver (normal where the GPU shares unified memory with the CPU); per-process memory is still listed")
+		}
+	}
+	return notes
 }
 
 // merge appends other's GPUs after r's, renumbering them and their processes.
