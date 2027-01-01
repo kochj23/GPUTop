@@ -50,7 +50,7 @@ Usage:
   --sudo   re-run through sudo for complete data: every user's processes on
            Linux, GPU power on macOS. Works with any command above; 'serve'
            accepts it only on a loopback address. gputop never sees the
-           password: sudo asks for it.
+           password; sudo asks for it.
 
 Keys in the live display (h or F1 shows them all):
   arrows PgUp PgDn Home End  move      P M N  sort by GPU %, memory, PID
