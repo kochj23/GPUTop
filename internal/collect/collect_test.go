@@ -588,12 +588,27 @@ func TestVendorName(t *testing.T) {
 	}
 }
 
-// The shape a tester reported from a unified-memory NVIDIA part (DGX Spark,
-// GB10): memory.used and memory.total are [N/A]. Values here are made up.
+// Real nvidia-smi output from a unified-memory NVIDIA part (DGX Spark, GB10, driver 580), sent by an outside
+// tester. Only the GPU UUID and the process path were replaced. memory.used and memory.total are the literal
+// string [N/A] while utilization.gpu is a bare 0, so one line holds both shapes.
+const gb10GPULine = "0, GPU-00000000-1111-2222-3333-444444444444, NVIDIA GB10, 0, [N/A], [N/A], 36, 9.42\n"
+const gb10AppLine = "GPU-00000000-1111-2222-3333-444444444444, 643330, /path/to/venv/bin/python, 170\n"
+
 func TestNvidiaUnifiedMemoryIsExplained(t *testing.T) {
-	gpus, _ := parseNvidiaGPUs("0, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, NVIDIA GB10, 96, [N/A], [N/A], 58, 41.20\n")
-	if len(gpus) != 1 || gpus[0].UtilizationPercent != 96 || gpus[0].MemoryUsedBytes != nil || gpus[0].MemoryTotalBytes != nil {
+	gpus, byUUID := parseNvidiaGPUs(gb10GPULine)
+	if len(gpus) != 1 || gpus[0].Name != "NVIDIA GB10" || gpus[0].MemoryUsedBytes != nil || gpus[0].MemoryTotalBytes != nil {
 		t.Fatalf("parsed %+v", gpus)
+	}
+	g := gpus[0]
+	if g.UtilizationPercent != 0 || g.UtilizationSource != SourceNvidiaSMI {
+		t.Errorf("a bare 0 is a reading, not a missing one: %v (%s)", g.UtilizationPercent, g.UtilizationSource)
+	}
+	if g.TemperatureCelsius == nil || *g.TemperatureCelsius != 36 || g.PowerWatts == nil || *g.PowerWatts != 9.42 {
+		t.Errorf("temperature/power = %v %v", g.TemperatureCelsius, g.PowerWatts)
+	}
+	procs := parseNvidiaApps(gb10AppLine, byUUID)
+	if len(procs) != 1 || procs[0].PID != 643330 || procs[0].Name != "python" || *procs[0].MemoryBytes != 170<<20 || procs[0].GPUPercent != nil {
+		t.Errorf("process = %+v", procs)
 	}
 	notes := nvidiaMemoryNotes(gpus)
 	if len(notes) != 1 || !strings.Contains(notes[0], "NVIDIA GB10") || !strings.Contains(notes[0], "unified memory") {
